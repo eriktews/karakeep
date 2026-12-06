@@ -178,4 +178,25 @@ Once you've configured an embedding model, you'll also want to enable auto-embed
 EMBEDDING_ENABLE_AUTO_INDEXING=true
 ```
 
+### Bookmark vectors
+
+Each bookmark can have two vectors, both generated with the same configured model:
+
+- The **search profile**, used by semantic search and to refine tag suggestions. It is the broader representation: type, tags, note, domain, URL, description, author, publisher, date, and asset metadata, plus a content excerpt.
+- The **similar-articles vector**, used by the related-articles section. It is deliberately lean: the title plus the summary, or a content excerpt until a summary exists. Metadata and tags would only add noise to similarity ranking.
+
+The two are stored separately and refreshed independently. Editing the title, summary or body refreshes both; editing a note, tags or link metadata only refreshes the search profile.
+
+Set `SIMILAR_ARTICLES_ENABLED=false` to skip the similar-articles vector entirely and roughly halve vector index growth. Related articles stay available and rank against the search profile instead. The section itself is always shown; only the vector behind it changes. Vectors generated before you disabled the feature are left untouched, and bookmarks embedded while it was disabled have no similar vector, so re-enabling it may require regenerating embeddings for them.
+
+Upon upgrading from a version that stored a single vector per bookmark, Karakeep recreates the missing similar-articles vectors in the background with low priority. Related articles for those bookmarks stay empty until the refresh reaches them, and new or updated bookmarks are processed first.
+
+To rebuild one profile on its own (for example after switching embedding models), use the admin background-jobs page or:
+
+```
+karakeep admin jobs regenerate-embeddings --status all --vectors similar
+```
+
+The `--vectors` option accepts `both`, `search` or `similar`.
+
 Note: Embeddings from different models are not compatible with each other. If you're to ever change the embedding model or the number of dimensions, you'll need to regenerate embeddings for *all* of your bookmarks.
