@@ -789,7 +789,7 @@ export async function runIndex(
   await markEmbeddingSuccess(bookmarkId, data.generation !== undefined);
 
   logger.info(
-    `[embeddings][${jobId}] Indexed embedding for bookmark ${bookmarkId} with ${data.embedding.length} dimensions`,
+    `[embeddings][${jobId}] Indexed embedding for bookmark ${bookmarkId} with ${data.embedding?.length ?? 0} dimensions`,
   );
 }
 

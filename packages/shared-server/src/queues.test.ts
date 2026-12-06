@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, it, vi } from "vitest";
 
+import serverConfig from "@karakeep/shared/config";
+
 import {
   buildCrawlIdempotencyKey,
   EmbeddingsQueue,
   embeddingInputsChanged,
+  getAffectedEmbeddingSlots,
   triggerEmbeddingRefresh,
   zEmbeddingsRequestSchema,
 } from "./queues";
@@ -111,6 +114,43 @@ describe("embeddingInputsChanged", () => {
   });
 });
 
+describe("getAffectedEmbeddingSlots", () => {
+  const original = serverConfig.embedding.enableSimilarArticles;
+  afterEach(() => {
+    serverConfig.embedding.enableSimilarArticles = original;
+  });
+
+  it("only refreshes the search profile for note, tag and metadata edits", () => {
+    for (const changes of [
+      { note: true },
+      { tags: true },
+      { linkMetadata: true },
+    ]) {
+      expect(getAffectedEmbeddingSlots(changes)).toEqual(["search"]);
+    }
+  });
+
+  it("refreshes both profiles when the title, summary or content changes", () => {
+    for (const changes of [
+      { title: true },
+      { summary: true },
+      { content: true },
+    ]) {
+      expect(getAffectedEmbeddingSlots(changes)).toEqual(["search", "similar"]);
+    }
+  });
+
+  it("collapses to the search profile when similar articles are disabled", () => {
+    serverConfig.embedding.enableSimilarArticles = false;
+    expect(getAffectedEmbeddingSlots({ title: true })).toEqual(["search"]);
+    expect(getAffectedEmbeddingSlots({})).toEqual([]);
+  });
+
+  it("returns nothing when no embedding input changed", () => {
+    expect(getAffectedEmbeddingSlots({})).toEqual([]);
+  });
+});
+
 describe("triggerEmbeddingRefresh", () => {
   afterEach(() => {
     vi.restoreAllMocks();
@@ -151,5 +191,37 @@ describe("triggerEmbeddingRefresh", () => {
       expect.objectContaining({ force: true }),
       { idempotencyKey: "embed-refresh:bookmark-1" },
     );
+  });
+
+  it("scopes the refresh to the requested slots", async () => {
+    const enqueue = vi
+      .spyOn(EmbeddingsQueue, "enqueue")
+      .mockResolvedValue(undefined);
+
+    await triggerEmbeddingRefresh("bookmark-1", { slots: ["search"] });
+
+    expect(enqueue).toHaveBeenCalledWith(
+      {
+        bookmarkId: "bookmark-1",
+        type: "embed",
+        runTaggingOnComplete: false,
+        slots: ["search"],
+      },
+      { idempotencyKey: "embed-refresh:bookmark-1:search" },
+    );
+  });
+
+  it("drops a similar-only refresh when similar articles are disabled", async () => {
+    const original = serverConfig.embedding.enableSimilarArticles;
+    serverConfig.embedding.enableSimilarArticles = false;
+    const enqueue = vi
+      .spyOn(EmbeddingsQueue, "enqueue")
+      .mockResolvedValue(undefined);
+    try {
+      await triggerEmbeddingRefresh("bookmark-1", { slots: ["similar"] });
+      expect(enqueue).not.toHaveBeenCalled();
+    } finally {
+      serverConfig.embedding.enableSimilarArticles = original;
+    }
   });
 });

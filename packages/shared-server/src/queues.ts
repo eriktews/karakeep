@@ -1,5 +1,6 @@
 import { z } from "zod";
 
+import serverConfig from "@karakeep/shared/config";
 import {
   EnqueueOptions,
   getQueueClient,
@@ -151,6 +152,11 @@ export const OpenAIQueue = createDeferredQueue<ZOpenAIRequest>("openai_queue", {
 // - "delete": removes the vector from the store.
 // - "delete_user": removes every vector of the user from the store (e.g. on
 //   account deletion, where the bookmarks are cascade deleted from the DB).
+export const zEmbeddingSlotsSchema = z
+  .array(z.enum(["search", "similar"]))
+  .min(1);
+export type EmbeddingSlot = z.infer<typeof zEmbeddingSlotsSchema>[number];
+
 export const zEmbeddingsRequestSchema = z.discriminatedUnion("type", [
   z.object({
     type: z.literal("embed"),
@@ -160,20 +166,40 @@ export const zEmbeddingsRequestSchema = z.discriminatedUnion("type", [
     // Repairs are bounded: the job carries how many repair attempts led to it,
     // so a lasting store outage cannot keep re-embedding forever.
     repairAttempt: z.number().int().min(0).optional(),
+    // Which vector profiles to generate. Omitted means both (or just the
+    // search profile when similar articles are disabled).
+    slots: zEmbeddingSlotsSchema.optional(),
   }),
   z.object({
     type: z.literal("index"),
     bookmarkId: z.string(),
     userId: z.string(),
-    embedding: z.array(z.number()),
     // Generation claimed by the embed run before it read the text. Used to
     // order writes so an older run cannot overwrite a newer vector. Optional
     // so jobs enqueued by an older version still validate and write as before.
     generation: z.number().int().optional(),
     // How many repairs led to this job. Optional for the same reason.
     repairAttempt: z.number().int().min(0).optional(),
-    // sha256 of the text the embedding was generated from. Optional so jobs
-    // enqueued by an older version still validate and write as before.
+    // Carried from the embed job so an index run that replaces itself with a
+    // refresh keeps the forced-rebuild intent.
+    force: z.boolean().optional(),
+    slots: zEmbeddingSlotsSchema.optional(),
+    // Omitted when that profile had no text to embed.
+    embedding: z.array(z.number()).optional(),
+    // `null` clears a stored similar vector; omitted leaves it untouched.
+    similarEmbedding: z.array(z.number()).nullish(),
+    // Fingerprints of the text each vector was generated from, used to avoid
+    // indexing a vector whose text changed while it was being generated.
+    // Optional so that index jobs enqueued by older versions still work.
+    fingerprints: z
+      .object({
+        search: z.string().optional(),
+        similar: z.string().optional(),
+      })
+      .optional(),
+    // sha256 of the text the embedding was generated from. Superseded by
+    // `fingerprints`, but kept so jobs enqueued by older versions still
+    // validate and are checked instead of written blindly.
     textHash: z.string().optional(),
   }),
   z.object({
@@ -311,11 +337,36 @@ export async function triggerSearchReindex(
 export interface BookmarkEmbeddingChangeSet {
   title?: boolean;
   summary?: boolean;
-  /** The bookmark's text or asset content. */
+  /** The bookmark's text or asset content (the similar profile's fallback). */
   content?: boolean;
   note?: boolean;
   tags?: boolean;
   linkMetadata?: boolean;
+}
+
+/**
+ * Which vector profiles an edit invalidates.
+ *
+ * Content changes (title, summary, body) feed both profiles. Notes, tags and
+ * link metadata only appear in the rich search profile, so they must not cause
+ * the lean similar vector to be recomputed. When the dedicated similar vector
+ * is disabled, only the search profile exists.
+ */
+export function getAffectedEmbeddingSlots(
+  changes: BookmarkEmbeddingChangeSet,
+): EmbeddingSlot[] {
+  const affectsContent = Boolean(
+    changes.title || changes.summary || changes.content,
+  );
+  const affectsSimilar =
+    serverConfig.embedding.enableSimilarArticles && affectsContent;
+  const affectsSearch = Boolean(
+    affectsContent || changes.note || changes.tags || changes.linkMetadata,
+  );
+  return [
+    ...(affectsSearch ? (["search"] as const) : []),
+    ...(affectsSimilar ? (["similar"] as const) : []),
+  ];
 }
 
 /**
@@ -338,23 +389,40 @@ export function embeddingInputsChanged(
 
 /**
  * Re-enqueues embedding generation for a bookmark whose text changed. The
- * idempotency key coalesces bursts of edits into one pending job.
+ * idempotency key coalesces bursts of edits into one pending job, per set of
+ * profiles so that a broad refresh isn't dropped in favour of a narrow one.
  */
 export async function triggerEmbeddingRefresh(
   bookmarkId: string,
-  opts?: Omit<EnqueueOptions, "idempotencyKey"> & { force?: boolean },
+  opts?: Omit<EnqueueOptions, "idempotencyKey"> & {
+    slots?: EmbeddingSlot[];
+    force?: boolean;
+  },
 ) {
-  const { force, ...enqueueOptions } = opts ?? {};
+  const { slots: requestedSlots, force, ...enqueueOptions } = opts ?? {};
+  const slots = (
+    requestedSlots ??
+    (serverConfig.embedding.enableSimilarArticles ? undefined : ["search"])
+  )?.filter(
+    (slot) =>
+      slot !== "similar" || serverConfig.embedding.enableSimilarArticles,
+  );
+  if (slots?.length === 0) {
+    return;
+  }
   await EmbeddingsQueue.enqueue(
     {
       bookmarkId,
       type: "embed",
       runTaggingOnComplete: false,
+      ...(slots ? { slots } : {}),
       ...(force ? { force } : {}),
     },
     {
       ...enqueueOptions,
-      idempotencyKey: `embed-refresh:${bookmarkId}`,
+      idempotencyKey: slots
+        ? `embed-refresh:${bookmarkId}:${[...slots].sort().join("+")}`
+        : `embed-refresh:${bookmarkId}`,
     },
   );
 }

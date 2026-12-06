@@ -84,6 +84,9 @@ const allEnv = z.object({
   CHAT_ENABLED: stringBool("false"),
   CHAT_MODEL: z.string().optional(),
   SEMANTIC_SEARCH_ENABLED: stringBool("true"),
+  // Gates the dedicated similar-articles vector. When disabled, related
+  // articles rank against the existing search-profile vector instead.
+  SIMILAR_ARTICLES_ENABLED: stringBool("true"),
   INFERENCE_JOB_TIMEOUT_SEC: z.coerce.number().default(30),
   INFERENCE_FETCH_TIMEOUT_SEC: z.coerce.number().default(300),
   INFERENCE_TEXT_MODEL: z.string().default("gpt-6-luna"),
@@ -476,6 +479,10 @@ const serverConfigSchema = allEnv.transform((val, ctx) => {
           ? // Enabled by default if using the default inference configuration (based on OpenAI models)
             !val.OLLAMA_BASE_URL && !val.OPENAI_BASE_URL && !!val.OPENAI_API_KEY
           : val.EMBEDDING_ENABLE_AUTO_INDEXING,
+      // Gates the dedicated similar-articles vector. Disabling it keeps the
+      // feature working on the search-profile vector, roughly halving the
+      // vector index size.
+      enableSimilarArticles: val.SIMILAR_ARTICLES_ENABLED,
       openAIApiKey: val.EMBEDDING_OPENAI_API_KEY,
       openAIBaseUrl: val.EMBEDDING_OPENAI_BASE_URL,
       textModel: val.EMBEDDING_TEXT_MODEL,
