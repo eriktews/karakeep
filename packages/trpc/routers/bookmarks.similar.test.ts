@@ -2,6 +2,7 @@ import { eq } from "drizzle-orm";
 import { beforeEach, describe, expect, test, vi } from "vitest";
 
 import { bookmarks } from "@karakeep/db/schema";
+import serverConfig from "@karakeep/shared/config";
 import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 
 import type { APICallerType, CustomTestContext, TestDB } from "../testUtils";
@@ -79,6 +80,7 @@ describe("bookmarks.getSimilarBookmarks", () => {
       id: source.id,
       limit: 20,
       offset: 0,
+      embedder: "similar",
       rankingScoreThreshold: 0.6,
     });
     expect(res.bookmarks.map((b) => b.id)).toEqual([second.id, first.id]);
@@ -117,6 +119,7 @@ describe("bookmarks.getSimilarBookmarks", () => {
       id: source.id,
       limit: 2,
       offset: 0,
+      embedder: "similar",
       rankingScoreThreshold: 0.6,
     });
     expect(firstPage.bookmarks.map((b) => b.id)).toEqual([first.id, second.id]);
@@ -137,6 +140,7 @@ describe("bookmarks.getSimilarBookmarks", () => {
       id: source.id,
       limit: 2,
       offset: 2,
+      embedder: "similar",
       rankingScoreThreshold: 0.6,
     });
     expect(secondPage.bookmarks.map((b) => b.id)).toEqual([third.id]);
@@ -184,6 +188,7 @@ describe("bookmarks.getSimilarBookmarks", () => {
       id: source.id,
       limit: 2,
       offset: 0,
+      embedder: "similar",
       rankingScoreThreshold: 0.6,
     });
     expect(vectorMocks.findSimilar).toHaveBeenNthCalledWith(2, {
@@ -191,6 +196,7 @@ describe("bookmarks.getSimilarBookmarks", () => {
       id: source.id,
       limit: 1,
       offset: 2,
+      embedder: "similar",
       rankingScoreThreshold: 0.6,
     });
     expect(res.bookmarks.map((b) => b.id)).toEqual([visible.id]);
@@ -259,6 +265,33 @@ describe("bookmarks.getSimilarBookmarks", () => {
       otherApi.getSimilarBookmarks({ bookmarkId: source.id }),
     ).rejects.toThrow("Bookmark not found");
     expect(vectorMocks.findSimilar).not.toHaveBeenCalled();
+  });
+
+  test<CustomTestContext>("falls back to the search profile when similar articles are disabled", async ({
+    apiCallers,
+    db,
+  }) => {
+    const original = serverConfig.embedding.enableSimilarArticles;
+    serverConfig.embedding.enableSimilarArticles = false;
+    try {
+      const api = apiCallers[0].bookmarks;
+      const source = await createBookmark(db, api, {
+        embeddingStatus: "success",
+      });
+      vectorMocks.findSimilar.mockResolvedValueOnce({
+        hits: [],
+        hasMore: false,
+        processingTimeMs: 1,
+      });
+
+      await api.getSimilarBookmarks({ bookmarkId: source.id });
+
+      expect(vectorMocks.findSimilar).toHaveBeenCalledWith(
+        expect.objectContaining({ embedder: "search" }),
+      );
+    } finally {
+      serverConfig.embedding.enableSimilarArticles = original;
+    }
   });
 
   test<CustomTestContext>("drops hits that belong to another user", async ({

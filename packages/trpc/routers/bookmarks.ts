@@ -20,7 +20,7 @@ import {
   AssetPreprocessingQueue,
   buildCrawlIdempotencyKey,
   EmbeddingsQueue,
-  embeddingInputsChanged,
+  getAffectedEmbeddingSlots,
   LinkCrawlerQueue,
   logEvent,
   LowPriorityCrawlerQueue,
@@ -785,7 +785,7 @@ export const bookmarksAppRouter = router({
         input.publisher !== undefined ||
         input.datePublished !== undefined ||
         input.dateModified !== undefined;
-      const embeddingInputsDidChange = embeddingInputsChanged({
+      const affectedSlots = getAffectedEmbeddingSlots({
         title: input.title !== undefined,
         summary: input.summary !== undefined,
         content: input.text !== undefined || input.assetContent !== undefined,
@@ -797,10 +797,11 @@ export const bookmarksAppRouter = router({
         triggerSearchReindex(input.bookmarkId, {
           groupId: ctx.user.id,
         }),
-        ...(embeddingInputsDidChange
+        ...(affectedSlots.length > 0
           ? [
               triggerEmbeddingRefresh(input.bookmarkId, {
                 groupId: ctx.user.id,
+                slots: affectedSlots,
               }),
             ]
           : []),
@@ -1341,6 +1342,12 @@ export const bookmarksAppRouter = router({
             id: input.bookmarkId,
             limit: remaining,
             offset: offset + consumed,
+            // Rank against the lean similar-articles vector when it is
+            // generated; otherwise fall back to the rich search profile, which
+            // every embedded bookmark still has.
+            embedder: serverConfig.embedding.enableSimilarArticles
+              ? "similar"
+              : "search",
             // Drop unrelated neighbours instead of padding the list with them.
             rankingScoreThreshold: SIMILAR_BOOKMARKS_SCORE_THRESHOLD,
           });
@@ -1672,6 +1679,7 @@ export const bookmarksAppRouter = router({
           }),
           triggerEmbeddingRefresh(input.bookmarkId, {
             groupId: ctx.user.id,
+            slots: ["search"],
           }),
           new WebhooksService(ctx.db).triggerWebhook(
             input.bookmarkId,

@@ -308,27 +308,31 @@ describe("Bookmark Routes", () => {
       type: BookmarkTypes.TEXT,
     });
 
-    for (const changes of [
-      { title: "New title" },
-      { summary: "New summary" },
-      { note: "New note" },
-      { text: "New text" },
-    ]) {
+    for (const [changes, slots] of [
+      [{ title: "New title" }, ["search", "similar"]],
+      [{ summary: "New summary" }, ["search", "similar"]],
+      [{ note: "New note" }, ["search"]],
+      [{ text: "New text" }, ["search", "similar"]],
+    ] as const) {
       refresh.mockClear();
       await api.updateBookmark({ bookmarkId: bookmark.id, ...changes });
       expect(refresh).toHaveBeenCalledWith(bookmark.id, {
         groupId: bookmark.userId,
+        slots,
       });
     }
 
-    // Link metadata is part of the embedding text too.
+    // Link metadata is part of the search profile only.
     const link = await api.createBookmark({
       url: "https://example.com/article",
       type: BookmarkTypes.LINK,
     });
     refresh.mockClear();
     await api.updateBookmark({ bookmarkId: link.id, description: "Updated" });
-    expect(refresh).toHaveBeenCalledWith(link.id, { groupId: link.userId });
+    expect(refresh).toHaveBeenCalledWith(link.id, {
+      groupId: link.userId,
+      slots: ["search"],
+    });
   });
 
   test<CustomTestContext>("edits that don't feed the embedding skip the refresh", async ({
@@ -368,6 +372,7 @@ describe("Bookmark Routes", () => {
     });
     expect(refresh).toHaveBeenCalledWith(bookmark.id, {
       groupId: bookmark.userId,
+      slots: ["search"],
     });
   });
 

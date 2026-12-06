@@ -370,24 +370,6 @@ export function getAffectedEmbeddingSlots(
 }
 
 /**
- * Whether an edit changed any of the bookmark fields that feed its embedding.
- * Kept next to `triggerEmbeddingRefresh` so callers don't each have to know
- * which fields are part of the text.
- */
-export function embeddingInputsChanged(
-  changes: BookmarkEmbeddingChangeSet,
-): boolean {
-  return Boolean(
-    changes.title ||
-    changes.summary ||
-    changes.content ||
-    changes.note ||
-    changes.tags ||
-    changes.linkMetadata,
-  );
-}
-
-/**
  * Re-enqueues embedding generation for a bookmark whose text changed. The
  * idempotency key coalesces bursts of edits into one pending job, per set of
  * profiles so that a broad refresh isn't dropped in favour of a narrow one.

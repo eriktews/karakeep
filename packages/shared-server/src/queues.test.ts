@@ -5,7 +5,6 @@ import serverConfig from "@karakeep/shared/config";
 import {
   buildCrawlIdempotencyKey,
   EmbeddingsQueue,
-  embeddingInputsChanged,
   getAffectedEmbeddingSlots,
   triggerEmbeddingRefresh,
   zEmbeddingsRequestSchema,
@@ -91,26 +90,6 @@ describe("zEmbeddingsRequestSchema", () => {
         repairAttempt: 1,
       }),
     ).toMatchObject({ repairAttempt: 1 });
-  });
-});
-
-describe("embeddingInputsChanged", () => {
-  it("is true for any field that feeds the embedding text", () => {
-    for (const changes of [
-      { title: true },
-      { summary: true },
-      { content: true },
-      { note: true },
-      { tags: true },
-      { linkMetadata: true },
-    ]) {
-      expect(embeddingInputsChanged(changes)).toBe(true);
-    }
-  });
-
-  it("is false when nothing relevant changed", () => {
-    expect(embeddingInputsChanged({})).toBe(false);
-    expect(embeddingInputsChanged({ title: false, note: false })).toBe(false);
   });
 });
 
