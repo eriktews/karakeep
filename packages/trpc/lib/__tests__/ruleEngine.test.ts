@@ -537,6 +537,7 @@ describe("RuleEngine", () => {
       expect(tagLink).toBeDefined();
       expect(triggerEmbeddingRefresh).toHaveBeenCalledWith(bookmarkId, {
         groupId: userId,
+        slots: ["search"],
       });
     });
 
@@ -563,6 +564,7 @@ describe("RuleEngine", () => {
       expect(tagLink).toBeUndefined();
       expect(triggerEmbeddingRefresh).toHaveBeenCalledWith(bookmarkId, {
         groupId: userId,
+        slots: ["search"],
       });
     });
 

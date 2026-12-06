@@ -298,6 +298,7 @@ export class Tag {
           }),
           triggerEmbeddingRefresh(id, {
             groupId: ctx.user.id,
+            slots: ["search"],
           }),
         ]),
       );
@@ -340,6 +341,7 @@ export class Tag {
         }),
         triggerEmbeddingRefresh(bookmarkId, {
           groupId: this.ctx.user.id,
+          slots: ["search"],
         }),
       ]),
     );
@@ -379,6 +381,7 @@ export class Tag {
             triggerSearchReindex(b.bookmarkId, { groupId: this.ctx.user.id }),
             triggerEmbeddingRefresh(b.bookmarkId, {
               groupId: this.ctx.user.id,
+              slots: ["search"],
             }),
           ]),
         );

@@ -282,6 +282,7 @@ export class RuleEngine {
         // Tags feed the embedding text.
         await triggerEmbeddingRefresh(this.bookmark.id, {
           groupId: this.bookmark.userId,
+          slots: ["search"],
         });
         return `Added tag ${action.tagId}`;
       }
@@ -297,6 +298,7 @@ export class RuleEngine {
         // Tags feed the embedding text.
         await triggerEmbeddingRefresh(this.bookmark.id, {
           groupId: this.bookmark.userId,
+          slots: ["search"],
         });
         return `Removed tag ${action.tagId}`;
       }

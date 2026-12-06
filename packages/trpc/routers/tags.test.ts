@@ -85,6 +85,7 @@ describe("Tags Routes", () => {
     // embedding text.
     expect(refresh).toHaveBeenCalledWith(bookmark.id, {
       groupId: bookmark.userId,
+      slots: ["search"],
     });
 
     const res = await db.query.bookmarkTags.findFirst({
@@ -139,6 +140,7 @@ describe("Tags Routes", () => {
     // carries it.
     expect(refresh).toHaveBeenCalledWith(bookmark.id, {
       groupId: bookmark.userId,
+      slots: ["search"],
     });
   });
 
@@ -183,6 +185,7 @@ describe("Tags Routes", () => {
     // text changes with them.
     expect(refresh).toHaveBeenCalledWith(createdBookmark.id, {
       groupId: createdBookmark.userId,
+      slots: ["search"],
     });
 
     // Verify that the bookmark now has tag1 and not tag2
