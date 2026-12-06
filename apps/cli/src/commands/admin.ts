@@ -668,6 +668,11 @@ jobsCmd
     "filter by embedding status (failure, pending, all)",
   )
   .option(
+    "--vectors <vectors>",
+    "which vectors to regenerate: both, search (semantic search and tag suggestions) or similar (related articles)",
+    "both",
+  )
+  .option(
     "--modified-within <duration>",
     modifiedWithinOptionDescription,
     parseDuration,
@@ -675,9 +680,21 @@ jobsCmd
   .action(async (opts) => {
     const api = getAPIClient();
     const status = opts.status as "failure" | "pending" | "all";
+    const vectors = opts.vectors as string;
+    if (!["both", "search", "similar"].includes(vectors)) {
+      printErrorMessageWithReason("Failed to queue embedding regeneration", {
+        message: `Invalid --vectors value "${vectors}". Use both, search or similar.`,
+      });
+      return;
+    }
+    const slots: ("search" | "similar")[] =
+      vectors === "both"
+        ? ["search", "similar"]
+        : [vectors === "search" ? "search" : "similar"];
     try {
       await api.admin.regenerateAllBookmarkEmbeddings.mutate({
         status,
+        slots,
         modifiedWithinSeconds: opts.modifiedWithin,
       });
       printStatusMessage(

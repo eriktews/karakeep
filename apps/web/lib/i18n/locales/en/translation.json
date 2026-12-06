@@ -1040,6 +1040,12 @@
         "migrate_large_link_html_content": "Move large inline HTML content to attachments",
         "reprocess_assets_fix_mode": "Reprocess unprocessed attachments"
       },
+      "embeddings_scope": {
+        "label": "Embeddings to regenerate",
+        "both": "Both",
+        "search": "Search only",
+        "similar": "Similar only"
+      },
       "confirm_action": "Confirm action",
       "confirm_action_description": "{{action}}?"
     },

@@ -18,6 +18,7 @@ import {
   users,
 } from "@karakeep/db/schema";
 import { QueuePriority } from "@karakeep/shared-server";
+import serverConfig from "@karakeep/shared/config";
 import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 
 import type { CustomTestContext } from "../testUtils";
@@ -282,12 +283,111 @@ describe("Admin Routes", () => {
           type: "embed",
           force: true,
           runTaggingOnComplete: false,
+          slots: ["search", "similar"],
         },
         {
           priority: QueuePriority.Low,
           groupId: "admin",
         },
       );
+    });
+
+    test<CustomTestContext>("regenerates a single vector profile", async ({
+      apiCallers,
+      db,
+    }) => {
+      const adminApi = await getAdminApi(db);
+      const bookmark = await apiCallers[0].bookmarks.createBookmark({
+        text: "single profile",
+        type: BookmarkTypes.TEXT,
+      });
+      await db
+        .update(bookmarks)
+        .set({ embeddingStatus: "success" })
+        .where(eq(bookmarks.id, bookmark.id));
+      testQueueMocks.embeddingsEnqueue.mockClear();
+      adminJobMocks.vectorClearIndex.mockClear();
+
+      await adminApi.regenerateAllBookmarkEmbeddings({
+        status: "all",
+        slots: ["similar"],
+      });
+
+      expect(adminJobMocks.vectorClearIndex).toHaveBeenCalledWith(["similar"]);
+      expect(testQueueMocks.embeddingsEnqueue).toHaveBeenCalledWith(
+        expect.objectContaining({
+          bookmarkId: bookmark.id,
+          slots: ["similar"],
+        }),
+        expect.anything(),
+      );
+      // A similar-only rebuild must not leave the bookmark "pending": the
+      // status tracks the search vector, which this run never writes.
+      const [row] = await db
+        .select({ embeddingStatus: bookmarks.embeddingStatus })
+        .from(bookmarks)
+        .where(eq(bookmarks.id, bookmark.id));
+      expect(row.embeddingStatus).toBe("success");
+    });
+
+    test<CustomTestContext>("only regenerates the search profile when similar articles are disabled", async ({
+      apiCallers,
+      db,
+    }) => {
+      const original = serverConfig.embedding.enableSimilarArticles;
+      serverConfig.embedding.enableSimilarArticles = false;
+      try {
+        const adminApi = await getAdminApi(db);
+        const bookmark = await apiCallers[0].bookmarks.createBookmark({
+          text: "disabled",
+          type: BookmarkTypes.TEXT,
+        });
+        testQueueMocks.embeddingsEnqueue.mockClear();
+        adminJobMocks.vectorClearIndex.mockClear();
+
+        await adminApi.regenerateAllBookmarkEmbeddings({
+          status: "all",
+          slots: ["search", "similar"],
+        });
+
+        expect(adminJobMocks.vectorClearIndex).toHaveBeenCalledWith(["search"]);
+        expect(testQueueMocks.embeddingsEnqueue).toHaveBeenCalledWith(
+          expect.objectContaining({
+            bookmarkId: bookmark.id,
+            slots: ["search"],
+          }),
+          expect.anything(),
+        );
+      } finally {
+        serverConfig.embedding.enableSimilarArticles = original;
+      }
+    });
+
+    test<CustomTestContext>("ignores a similar-only request when similar articles are disabled", async ({
+      apiCallers,
+      db,
+    }) => {
+      const original = serverConfig.embedding.enableSimilarArticles;
+      serverConfig.embedding.enableSimilarArticles = false;
+      try {
+        const adminApi = await getAdminApi(db);
+        await apiCallers[0].bookmarks.createBookmark({
+          text: "disabled",
+          type: BookmarkTypes.TEXT,
+        });
+        testQueueMocks.embeddingsEnqueue.mockClear();
+        adminJobMocks.vectorClearIndex.mockClear();
+
+        await adminApi.regenerateAllBookmarkEmbeddings({
+          status: "all",
+          slots: ["similar"],
+        });
+
+        expect(adminJobMocks.vectorClearIndex).not.toHaveBeenCalled();
+        expect(testQueueMocks.embeddingsEnqueue).not.toHaveBeenCalled();
+      } finally {
+        serverConfig.embedding.enableSimilarArticles = original;
+      }
     });
 
     test<CustomTestContext>("filters asset reprocessing using the bookmark modified date", async ({

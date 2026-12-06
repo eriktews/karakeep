@@ -116,6 +116,9 @@ export const adminAppRouter = router({
           pending: z.number(),
           failed: z.number(),
         }),
+        // Whether the dedicated similar-articles vector is generated, so the
+        // admin UI can offer to regenerate it on its own.
+        similarArticlesEnabled: z.boolean(),
         adminMaintenanceStats: z.object({
           queued: z.number(),
         }),
@@ -262,6 +265,7 @@ export const adminAppRouter = router({
           pending: pendingEmbeddings,
           failed: failedEmbeddings,
         },
+        similarArticlesEnabled: serverConfig.embedding.enableSimilarArticles,
         adminMaintenanceStats: {
           queued:
             queuedAdminMaintenance.pending +
@@ -350,6 +354,11 @@ export const adminAppRouter = router({
       z
         .object({
           status: z.enum(["failure", "pending", "all"]).default("all"),
+          // Which vector profiles to rebuild. Defaults to both.
+          slots: z
+            .array(z.enum(["search", "similar"]))
+            .min(1)
+            .default(["search", "similar"]),
           modifiedWithinSeconds:
             zAdminJobModifiedWithinSecondsSchema.optional(),
         })
@@ -359,9 +368,25 @@ export const adminAppRouter = router({
       const status = input?.status ?? "all";
       const modifiedAtFilter = modifiedWithin(input?.modifiedWithinSeconds);
 
+      const requestedSlots = input?.slots ?? ["search", "similar"];
+      let slots: ("search" | "similar")[];
+      if (!serverConfig.embedding.enableSimilarArticles) {
+        // Similar vectors are not generated, so there is nothing to rebuild.
+        slots = requestedSlots.includes("search") ? ["search"] : [];
+      } else if (status !== "all" && !requestedSlots.includes("search")) {
+        // Bookmarks selected by status may not have a search vector yet, and a
+        // similar-only rebuild would never give them one. Rebuild both.
+        slots = ["search", "similar"];
+      } else {
+        slots = requestedSlots;
+      }
+      if (slots.length === 0) {
+        return;
+      }
+
       if (status === "all" && input?.modifiedWithinSeconds === undefined) {
         const vectorStore = await getVectorStoreClient();
-        await vectorStore?.clearIndex();
+        await vectorStore?.clearIndex(slots);
       }
 
       // Stream through the matching bookmarks in keyset-paginated batches so we
@@ -397,7 +422,9 @@ export const adminAppRouter = router({
         }
 
         const ids = page.map((b) => b.id);
-        if (status !== "pending") {
+        // A similar-only rebuild must not strand bookmarks in "pending": it
+        // never writes the search vector, which is what the status tracks.
+        if (status !== "pending" && slots.includes("search")) {
           await ctx.db
             .update(bookmarks)
             .set({ embeddingStatus: "pending" })
@@ -412,6 +439,7 @@ export const adminAppRouter = router({
                 type: "embed",
                 force: true,
                 runTaggingOnComplete: false,
+                slots,
               },
               {
                 priority: QueuePriority.Low,
