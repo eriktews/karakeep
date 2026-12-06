@@ -10,7 +10,9 @@ import { BookmarkTypes } from "@karakeep/shared/types/bookmarks";
 import { EmbeddingClientFactory } from "@karakeep/shared/inference";
 import { UncertainVectorWriteError } from "@karakeep/shared/vectorStore";
 
+import type { EmbeddableBookmark } from "./workers/embeddingsWorker";
 import {
+  buildEmbeddingTexts,
   embeddingStatusUpdate,
   isStaleEmbeddingText,
   runEmbed,
@@ -23,6 +25,7 @@ const mocks = await vi.hoisted(async () => {
     db: getInMemoryDB(true),
     embeddingsEnqueue: vi.fn(),
     openaiEnqueue: vi.fn(),
+    triggerEmbeddingRefresh: vi.fn(),
   };
 });
 
@@ -38,6 +41,7 @@ vi.mock("@karakeep/shared-server", async (original) => ({
     opts: { defaultJobArgs: { numRetries: 3 }, keepFailedJobs: false },
   },
   OpenAIQueue: { enqueue: mocks.openaiEnqueue },
+  triggerEmbeddingRefresh: mocks.triggerEmbeddingRefresh,
 }));
 
 const db = mocks.db;
@@ -627,13 +631,11 @@ describe("runIndex", () => {
     await runIndex(client, buildJob(request), request);
 
     expect(addVectors).not.toHaveBeenCalled();
-    expect(mocks.embeddingsEnqueue).toHaveBeenCalledTimes(1);
-    expect(mocks.embeddingsEnqueue.mock.calls[0]![0]).toMatchObject({
-      type: "embed",
-      bookmarkId: bookmark.id,
-      runTaggingOnComplete: false,
+    expect(mocks.triggerEmbeddingRefresh).toHaveBeenCalledTimes(1);
+    expect(mocks.triggerEmbeddingRefresh).toHaveBeenCalledWith(bookmark.id, {
+      priority: 0,
+      groupId: bookmark.userId,
       force: true,
-      repairAttempt: 0,
     });
     const row = await readBookmark(bookmark.id);
     expect(row.embeddingStatus).not.toBe("success");
@@ -701,8 +703,8 @@ describe("runEmbed", () => {
   test("carries the repair attempt into the index job", async () => {
     // A re-embed triggered by a repair must not reset the repair bound.
     const build = vi.spyOn(EmbeddingClientFactory, "build").mockReturnValue({
-      generateEmbeddingFromText: async () => ({
-        embeddings: [[0.1, 0.2]],
+      generateEmbeddingFromText: async (texts: string[]) => ({
+        embeddings: texts.map(() => [0.1, 0.2]),
         promptTokens: 1,
         totalTokens: 2,
       }),
@@ -741,6 +743,16 @@ const indexJob: ZEmbeddingsRequest = {
   bookmarkId: "bookmark-1",
   userId: "user-1",
   embedding: [0.1, 0.2],
+  slots: ["search", "similar"],
+  similarEmbedding: [0.3, 0.4],
+};
+
+const similarOnlyIndexJob: ZEmbeddingsRequest = {
+  type: "index",
+  bookmarkId: "bookmark-1",
+  userId: "user-1",
+  similarEmbedding: [0.3, 0.4],
+  slots: ["similar"],
 };
 
 const deleteJob: ZEmbeddingsRequest = {
@@ -757,9 +769,11 @@ const deleteUserJob: ZEmbeddingsRequest = {
 describe("embeddingStatusUpdate", () => {
   it("never confirms an embedding on job completion", () => {
     // Only the index run that persisted the vector marks it as successful, so
-    // a skipped index (stale text, deleted bookmark) cannot claim otherwise.
+    // a skipped index (superseded generation, stale text, deleted bookmark)
+    // cannot claim otherwise.
     expect(embeddingStatusUpdate(embedJob, "success")).toBeNull();
     expect(embeddingStatusUpdate(indexJob, "success")).toBeNull();
+    expect(embeddingStatusUpdate(similarOnlyIndexJob, "success")).toBeNull();
   });
 
   it("records failures only where the status is still pending", () => {
@@ -771,6 +785,13 @@ describe("embeddingStatusUpdate", () => {
       value: "failure",
       onlyWhenPending: true,
     });
+  });
+
+  it("never touches the status of a similar-only run", () => {
+    expect(embeddingStatusUpdate(similarOnlyIndexJob, "failure")).toBeNull();
+    expect(
+      embeddingStatusUpdate({ ...embedJob, slots: ["similar"] }, "failure"),
+    ).toBeNull();
   });
 
   it("never touches the status of a delete job", () => {
@@ -803,5 +824,69 @@ describe("isStaleEmbeddingText", () => {
 
   it("is not stale without current text when there is no fingerprint", () => {
     expect(isStaleEmbeddingText(null, undefined)).toBe(false);
+  });
+});
+
+function bookmark(
+  overrides: Partial<Record<string, unknown>> = {},
+): EmbeddableBookmark {
+  return {
+    id: "bookmark-1",
+    userId: "user-1",
+    type: "text",
+    title: "My title",
+    summary: null,
+    note: "A note",
+    link: null,
+    text: { sourceUrl: null, text: "Body content" },
+    asset: null,
+    tagsOnBookmarks: [{ tag: { name: "rust" } }],
+    ...overrides,
+  } as unknown as EmbeddableBookmark;
+}
+
+describe("buildEmbeddingTexts", () => {
+  it("keeps tags and metadata out of the similar profile", async () => {
+    const texts = await buildEmbeddingTexts(
+      bookmark({ summary: "My summary" }),
+    );
+
+    expect(texts.similar).toBe("Title: My title\n\nSummary: My summary");
+    expect(texts.search).toContain("Type: text");
+    expect(texts.search).toContain("Tags: rust");
+    expect(texts.search).toContain("Note: A note");
+    expect(texts.search).toContain("Content excerpt: Body content");
+    expect(texts.similar).not.toContain("rust");
+  });
+
+  it("falls back to the content excerpt when there is no summary", async () => {
+    const texts = await buildEmbeddingTexts(bookmark());
+    expect(texts.similar).toBe(
+      "Title: My title\n\nContent excerpt: Body content",
+    );
+  });
+
+  it("omits the title when there is none", async () => {
+    const texts = await buildEmbeddingTexts(
+      bookmark({
+        title: null,
+        text: { sourceUrl: null, text: "Body content" },
+      }),
+    );
+    expect(texts.similar).toBe("Content excerpt: Body content");
+  });
+
+  it("has no similar text when there is nothing lean to embed", async () => {
+    const texts = await buildEmbeddingTexts(
+      bookmark({
+        title: null,
+        text: null,
+        note: null,
+        tagsOnBookmarks: [],
+      }),
+    );
+    expect(texts.similar).toBeNull();
+    // The search profile still carries the bookmark type.
+    expect(texts.search).toBe("Type: text");
   });
 });

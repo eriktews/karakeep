@@ -1,15 +1,20 @@
 import { createHash } from "node:crypto";
 
-import { and, eq } from "drizzle-orm";
+import { and, asc, eq, gt } from "drizzle-orm";
 
-import type { ZEmbeddingsRequest } from "@karakeep/shared-server";
+import type {
+  EmbeddingSlot,
+  ZEmbeddingsRequest,
+} from "@karakeep/shared-server";
 import type { DB } from "@karakeep/db";
 import { db } from "@karakeep/db";
-import { bookmarks } from "@karakeep/db/schema";
+import { bookmarks, config } from "@karakeep/db/schema";
 import {
   addLogFields,
   EmbeddingsQueue,
   OpenAIQueue,
+  QueuePriority,
+  triggerEmbeddingRefresh,
   zEmbeddingsRequestSchema,
 } from "@karakeep/shared-server";
 import serverConfig from "@karakeep/shared/config";
@@ -43,6 +48,18 @@ import { clearPendingEmbeddingStatus } from "./utils/embeddingStatus";
 
 const MAX_EMBEDDING_CONTENT_EXCERPT_LENGTH = 3000;
 const MAX_EMBEDDING_METADATA_LENGTH = 800;
+const SIMILAR_EMBEDDINGS_BACKFILL_CONFIG_KEY = "similar_embeddings_backfill_v1";
+const SIMILAR_EMBEDDINGS_BACKFILL_PAGE_SIZE = 1000;
+
+/**
+ * The vector slots a bookmark gets by default. The lean similar-articles
+ * vector only exists when the related-articles feature is enabled.
+ */
+function getDefaultEmbeddingSlots(): EmbeddingSlot[] {
+  return serverConfig.embedding.enableSimilarArticles
+    ? ["search", "similar"]
+    : ["search"];
+}
 
 export class EmbeddingsWorker {
   static async build() {
@@ -91,27 +108,136 @@ export class EmbeddingsWorker {
       },
     );
 
+    // Upgrade path: populate the dedicated similar-articles index for
+    // bookmarks that were embedded before it existed. Fire-and-forget so a
+    // large collection doesn't delay worker startup.
+    void backfillSimilarEmbeddings().catch((error) => {
+      logger.error(`Failed to backfill similar-articles embeddings: ${error}`);
+    });
+
     return worker;
   }
 }
 
 /**
- * Decides the `embeddingStatus` change a job is allowed to make on completion
- * or failure.
+ * One-time upgrade backfill for the dedicated similar-articles vector index.
  *
- * `success` is never written here: only the `index` run that actually persisted
- * a vector writes it, so a skipped index (stale text, deleted bookmark) cannot
- * claim the bookmark is indexed. A failure is only written where the status is
- * still `pending`, so a failed refresh cannot downgrade a bookmark that already
- * has a usable vector.
+ * Bookmarks embedded by older versions only have their search-profile vector,
+ * so similar articles would stay empty until an admin ran
+ * `regenerate-embeddings`. Instead, enqueue a low-priority refresh that
+ * recomputes only the `similar` slot for every already-embedded bookmark. The
+ * job is idempotent (`embed-refresh:<id>:similar`), so an interrupted backfill
+ * simply resumes on the next start.
+ */
+export async function backfillSimilarEmbeddings(): Promise<void> {
+  if (!serverConfig.embedding.enableSimilarArticles) {
+    logger.debug(
+      "[embeddings] Similar articles are disabled, skipping the similar-embeddings backfill",
+    );
+    return;
+  }
+  if (!serverConfig.embedding.enableAutoIndexing) {
+    logger.debug(
+      "[embeddings] Auto-indexing is disabled, skipping the similar-embeddings backfill",
+    );
+    return;
+  }
+  if (!(await getVectorStoreClient())) {
+    logger.debug(
+      "[embeddings] Vector store is not configured, skipping the similar-embeddings backfill",
+    );
+    return;
+  }
+
+  const marker = await db
+    .select({ key: config.key })
+    .from(config)
+    .where(eq(config.key, SIMILAR_EMBEDDINGS_BACKFILL_CONFIG_KEY))
+    .limit(1);
+  if (marker.length > 0) {
+    return;
+  }
+
+  logger.info(
+    "[embeddings] Backfilling similar-articles embeddings for existing bookmarks ...",
+  );
+  let cursor: string | undefined;
+  let enqueued = 0;
+  for (;;) {
+    const page = await db
+      .select({ id: bookmarks.id })
+      .from(bookmarks)
+      .where(
+        and(
+          eq(bookmarks.embeddingStatus, "success"),
+          cursor ? gt(bookmarks.id, cursor) : undefined,
+        ),
+      )
+      .orderBy(asc(bookmarks.id))
+      .limit(SIMILAR_EMBEDDINGS_BACKFILL_PAGE_SIZE);
+    if (page.length === 0) {
+      break;
+    }
+    await Promise.all(
+      page.map((bookmark) =>
+        triggerEmbeddingRefresh(bookmark.id, {
+          priority: QueuePriority.Low,
+          groupId: "embeddings-backfill",
+          slots: ["similar"],
+        }),
+      ),
+    );
+    enqueued += page.length;
+    cursor = page[page.length - 1]!.id;
+    if (page.length < SIMILAR_EMBEDDINGS_BACKFILL_PAGE_SIZE) {
+      break;
+    }
+  }
+
+  await db
+    .insert(config)
+    .values({ key: SIMILAR_EMBEDDINGS_BACKFILL_CONFIG_KEY, value: "true" })
+    .onConflictDoNothing();
+  logger.info(
+    `[embeddings] Backfill enqueued ${enqueued} similar-articles embedding(s)`,
+  );
+}
+
+/**
+ * Pure decision for how a job outcome updates the bookmark's embedding
+ * status, which tracks whether a usable search-profile vector is indexed:
+ *
+ * - "success" is only confirmed by an index job that actually persisted the
+ *   vectors. It is never downgraded: when a later embed (e.g. an embedding
+ *   refresh after an edit) fails permanently, the previously indexed — possibly
+ *   stale — vector remains usable for similarity results.
+ * - "failure" means vector generation or persistence permanently failed while
+ *   no usable vector is known to exist, so it only applies to bookmarks that
+ *   are still "pending".
+ *
+ * Jobs that don't touch the search slot (similar-only runs) never change the
+ * status in either direction, and a failure is only written where the status
+ * is still `pending`, so a failed refresh cannot downgrade a bookmark that
+ * already has a usable vector.
  */
 export function embeddingStatusUpdate(
   request: ZEmbeddingsRequest,
   status: "success" | "failure",
 ): { value: "success" | "failure"; onlyWhenPending: boolean } | null {
+  // Delete jobs don't track a status.
   if (request.type === "delete" || request.type === "delete_user") {
     return null;
   }
+
+  // "success" tracks whether the bookmark has a usable search-profile vector.
+  // A similar-only run must never mutate that status: it can neither confirm
+  // that a search vector exists nor report that search indexing failed.
+  const slots = request.slots ?? ["search", "similar"];
+  if (!slots.includes("search")) {
+    return null;
+  }
+
+  // Only the index run that persisted the vector writes `success`.
   if (status === "success") {
     return null;
   }
@@ -127,7 +253,8 @@ async function attemptMarkEmbeddingStatus(
   }
   try {
     const request = zEmbeddingsRequestSchema.parse(jobData);
-    if (request.type === "delete" || request.type === "delete_user") {
+    // Only bookmark-scoped jobs carry an embedding status.
+    if (request.type !== "embed" && request.type !== "index") {
       return;
     }
     const update = embeddingStatusUpdate(request, status);
@@ -138,12 +265,12 @@ async function attemptMarkEmbeddingStatus(
       .update(bookmarks)
       .set({ embeddingStatus: update.value })
       .where(
-        and(
-          eq(bookmarks.id, request.bookmarkId),
-          update.onlyWhenPending
-            ? eq(bookmarks.embeddingStatus, "pending")
-            : undefined,
-        ),
+        update.onlyWhenPending
+          ? and(
+              eq(bookmarks.id, request.bookmarkId),
+              eq(bookmarks.embeddingStatus, "pending"),
+            )
+          : eq(bookmarks.id, request.bookmarkId),
       );
   } catch (e) {
     logger.error(
@@ -243,6 +370,10 @@ function fetchBookmark(tx: Pick<DB, "query">, bookmarkId: string) {
     .sync();
 }
 
+export type EmbeddableBookmark = NonNullable<
+  Awaited<ReturnType<typeof fetchBookmark>>
+>;
+
 function normalizeEmbeddingText(text: string | null | undefined) {
   const normalized = text?.replace(/\s+/g, " ").trim();
   return normalized && normalized.length > 0 ? normalized : null;
@@ -253,6 +384,17 @@ function truncateText(text: string, maxLength: number) {
     return text;
   }
   return `${text.slice(0, Math.max(0, maxLength - 1)).trimEnd()}…`;
+}
+
+function appendEmbeddingField(
+  parts: string[],
+  label: string,
+  value: string | null | undefined,
+) {
+  const normalized = normalizeEmbeddingText(value);
+  if (normalized) {
+    parts.push(`${label}: ${normalized}`);
+  }
 }
 
 function hostnameFromUrl(url: string | null | undefined) {
@@ -334,9 +476,84 @@ function contentBudget(maxTextLength: number) {
   );
 }
 
-async function buildEmbeddingText(
-  bookmark: NonNullable<ReturnType<typeof fetchBookmark>>,
+function truncateToContextLength(fullText: string): string {
+  const maxTextLength = serverConfig.embedding.contextLength;
+  return fullText.length > maxTextLength
+    ? fullText.substring(0, maxTextLength)
+    : fullText;
+}
+
+export interface EmbeddingTexts {
+  search: string | null;
+  similar: string | null;
+}
+
+/**
+ * Builds the lean text that gets embedded for similar-article lookups.
+ *
+ * - When a summary exists, similarity is based on `Title` + `Summary`. The
+ *   summary is the distilled signal, so URL/metadata/tags are intentionally
+ *   left out.
+ * - Before a summary exists (or for bookmark types that aren't summarized),
+ *   fall back to `Title` + the readable `Content excerpt`.
+ */
+function buildSimilarEmbeddingTextFromContent(
+  bookmark: EmbeddableBookmark,
+  rawContent: string | null,
+): string | null {
+  const parts: string[] = [];
+
+  // Prefer the user-provided title, then fall back to the crawled page title
+  // or the asset file name.
+  const title = bookmark.title?.trim()
+    ? bookmark.title
+    : (bookmark.link?.title ?? bookmark.asset?.fileName ?? null);
+  appendEmbeddingField(parts, "Title", title);
+
+  const summary = normalizeEmbeddingText(bookmark.summary);
+  if (summary) {
+    parts.push(`Summary: ${summary}`);
+  } else {
+    const normalizedContent = normalizeEmbeddingText(rawContent);
+    if (normalizedContent) {
+      parts.push(
+        `Content excerpt: ${truncateText(
+          normalizedContent,
+          contentBudget(serverConfig.embedding.contextLength),
+        )}`,
+      );
+    }
+  }
+
+  if (parts.length === 0) {
+    return null;
+  }
+
+  return truncateToContextLength(parts.join("\n\n"));
+}
+
+/**
+ * Builds the lean similar-articles embedding text for a bookmark.
+ */
+export async function buildSimilarEmbeddingText(
+  bookmark: EmbeddableBookmark,
 ): Promise<string | null> {
+  return buildSimilarEmbeddingTextFromContent(
+    bookmark,
+    await getRawContent(bookmark),
+  );
+}
+
+/**
+ * Builds the rich search-profile text that gets embedded for semantic search
+ * and tag suggestions. Deliberately much broader than the similar-articles
+ * text: those features need to match on tags, domains, notes and metadata —
+ * which would only add noise to similarity ranking.
+ */
+function buildSearchEmbeddingTextFromContent(
+  bookmark: EmbeddableBookmark,
+  rawContent: string | null,
+): string | null {
   const parts: string[] = [];
 
   appendProfileField(parts, "Title", bookmark.title);
@@ -349,8 +566,6 @@ async function buildEmbeddingText(
 
   appendProfileField(parts, "Summary", bookmark.summary);
   appendProfileField(parts, "Note", bookmark.note);
-
-  let rawContent: string | null = null;
 
   if (bookmark.link) {
     appendProfileField(parts, "Domain", hostnameFromUrl(bookmark.link.url));
@@ -366,10 +581,6 @@ async function buildEmbeddingText(
     appendProfileField(parts, "Author", bookmark.link.author);
     appendProfileField(parts, "Publisher", bookmark.link.publisher);
     appendProfileField(parts, "Published", bookmark.link.datePublished);
-    rawContent = await Bookmark.getBookmarkPlainTextContent(
-      bookmark.link,
-      bookmark.userId,
-    );
   } else if (bookmark.text) {
     appendProfileField(
       parts,
@@ -381,7 +592,6 @@ async function buildEmbeddingText(
       "Source domain",
       hostnameFromUrl(bookmark.text.sourceUrl),
     );
-    rawContent = bookmark.text.text;
   } else if (bookmark.asset) {
     appendProfileField(
       parts,
@@ -400,7 +610,6 @@ async function buildEmbeddingText(
       "Metadata",
       metadataForEmbedding(bookmark.asset.metadata),
     );
-    rawContent = bookmark.asset.content;
   }
 
   const normalizedContent = normalizeEmbeddingText(rawContent);
@@ -417,14 +626,54 @@ async function buildEmbeddingText(
     return null;
   }
 
-  const fullText = parts.join("\n\n");
-  const maxTextLength = serverConfig.embedding.contextLength;
-  return fullText.length > maxTextLength
-    ? fullText.substring(0, maxTextLength)
-    : fullText;
+  return truncateToContextLength(parts.join("\n\n"));
 }
 
-function hashEmbeddingText(text: string) {
+/**
+ * Builds the rich semantic-search / tag-suggestion embedding text for a
+ * bookmark.
+ */
+export async function buildSearchEmbeddingText(
+  bookmark: EmbeddableBookmark,
+): Promise<string | null> {
+  return buildSearchEmbeddingTextFromContent(
+    bookmark,
+    await getRawContent(bookmark),
+  );
+}
+
+/**
+ * Builds both embedding texts for a bookmark: the lean similar-articles text
+ * and the rich semantic-search profile text. The (potentially expensive)
+ * content read is shared between the two.
+ */
+export async function buildEmbeddingTexts(
+  bookmark: EmbeddableBookmark,
+): Promise<EmbeddingTexts> {
+  const rawContent = await getRawContent(bookmark);
+  return {
+    similar: buildSimilarEmbeddingTextFromContent(bookmark, rawContent),
+    search: buildSearchEmbeddingTextFromContent(bookmark, rawContent),
+  };
+}
+
+async function getRawContent(
+  bookmark: EmbeddableBookmark,
+): Promise<string | null> {
+  if (bookmark.link) {
+    return await Bookmark.getBookmarkPlainTextContent(
+      bookmark.link,
+      bookmark.userId,
+    );
+  } else if (bookmark.text) {
+    return bookmark.text.text;
+  } else if (bookmark.asset) {
+    return bookmark.asset.content;
+  }
+  return null;
+}
+
+function fingerprint(text: string): string {
   return createHash("sha256").update(text).digest("hex");
 }
 
@@ -437,12 +686,12 @@ export function isStaleEmbeddingText(
   currentText: string | null,
   textHash: string | undefined,
 ) {
-  return (
-    !!textHash && (!currentText || hashEmbeddingText(currentText) !== textHash)
-  );
+  return !!textHash && (!currentText || fingerprint(currentText) !== textHash);
 }
 
-async function runEmbeddings(job: DequeuedJob<ZEmbeddingsRequest>) {
+type EmbedRequest = Extract<ZEmbeddingsRequest, { type: "embed" }>;
+
+export async function runEmbeddings(job: DequeuedJob<ZEmbeddingsRequest>) {
   const jobId = job.id;
   const data = job.data;
   addLogFields<"embeddingsWorker.run">({
@@ -457,7 +706,8 @@ async function runEmbeddings(job: DequeuedJob<ZEmbeddingsRequest>) {
     logger.debug(
       `[embeddings][${jobId}] Vector store is not configured, skipping embedding ${data.type}`,
     );
-    // No vector can be stored, so a pending status would never settle.
+    // The vector cannot be stored, so the bookmark must not stay "pending":
+    // only a queued/running job means pending, and this one is done.
     if (data.type === "embed" || data.type === "index") {
       await clearPendingEmbeddingStatus(data.bookmarkId);
     }
@@ -496,7 +746,6 @@ async function runEmbeddings(job: DequeuedJob<ZEmbeddingsRequest>) {
 }
 
 type IndexRequest = Extract<ZEmbeddingsRequest, { type: "index" }>;
-type EmbedRequest = Extract<ZEmbeddingsRequest, { type: "embed" }>;
 
 /**
  * How many repair jobs a bookmark's embedding may chain through before the
@@ -575,6 +824,12 @@ function enqueueWriteRepair(
       // fingerprint so the repair re-embeds instead of storing the old vector.
       textHash: data.textHash,
       repairAttempt: attempt,
+      ...(data.slots ? { slots: data.slots } : {}),
+      ...(data.similarEmbedding !== undefined
+        ? { similarEmbedding: data.similarEmbedding }
+        : {}),
+      ...(data.force ? { force: data.force } : {}),
+      ...(data.fingerprints ? { fingerprints: data.fingerprints } : {}),
     },
     data.userId,
     priority,
@@ -599,6 +854,7 @@ async function enqueueRefresh(
   userId: string,
   priority: number | undefined,
   attempt: number,
+  slots?: EmbeddingSlot[],
 ) {
   await enqueueRepairJob(
     bookmarkId,
@@ -608,22 +864,25 @@ async function enqueueRefresh(
       runTaggingOnComplete: false,
       force: true,
       repairAttempt: attempt,
+      ...(slots ? { slots } : {}),
     },
     userId,
     priority,
-    `embed-refresh:${bookmarkId}:${attempt}`,
+    `embed-refresh:${bookmarkId}:${slots ? [...slots].sort().join("+") : "all"}:${attempt}`,
     0,
   );
 }
 
 /**
- * Persists a precomputed vector, but only if no vector generated from newer
- * text is already in the store.
+ * Persists the precomputed vectors, but only when no vector generated from
+ * newer text is already in the store.
  *
- * Generation order is the order in which the runs read the text (each run
- * claims its generation before reading), so a lower generation never
- * legitimately wins. See `runEmbed` for the claim and
- * `utils/embeddingGeneration.ts` for the comparison itself.
+ * Two independent guards apply:
+ * - the fingerprints of the texts the vectors were computed from, so a run
+ *   never writes a vector whose text changed while it was in flight;
+ * - the generation the embed run claimed before reading the text, so a run
+ *   that read older text cannot overwrite a newer run's vectors even when the
+ *   fingerprints still match (see `utils/embeddingGeneration.ts`).
  */
 export async function runIndex(
   vectorStoreClient: VectorStoreClient,
@@ -634,42 +893,88 @@ export async function runIndex(
   const bookmarkId = data.bookmarkId;
   const repairAttempt = data.repairAttempt ?? 0;
 
-  // The text can change between the "embed" run that generated the vector and
-  // this run that persists it: edits are coalesced by an idempotency key that
+  // Jobs enqueued before the search/similar split carry neither `slots` nor
+  // `similarEmbedding`: they only ever computed the search profile. Treating
+  // them as "both" would coerce the missing `similarEmbedding` to `null`
+  // below, which clears (or, on upgrade, deletes a just-backfilled) similar
+  // vector. They are search-only.
+  const isLegacyJob =
+    data.slots === undefined && data.similarEmbedding === undefined;
+  const requestedSlots: EmbeddingSlot[] =
+    data.slots ?? (isLegacyJob ? ["search"] : getDefaultEmbeddingSlots());
+  // When related articles are disabled, never write the similar vector. Jobs
+  // queued before the feature was turned off may still carry one.
+  const slots = serverConfig.embedding.enableSimilarArticles
+    ? requestedSlots
+    : requestedSlots.filter((slot) => slot !== "similar");
+  if (slots.length === 0) {
+    logger.debug(
+      `[embeddings][${jobId}] Similar articles are disabled, skipping similar-only vector indexing`,
+    );
+    return;
+  }
+
+  // The text can change between the "embed" run that generated the vectors and
+  // this run that persists them: edits are coalesced by an idempotency key that
   // does not order runs, and with several workers an older run can finish
-  // last. Never write a vector for text that is no longer current; queue a
+  // last. Never write vectors for text that is no longer current; queue a
   // refresh and let that run persist the latest text. That enqueue coalesces
   // with any other refresh of the bookmark, which is safe: a queued run reads
   // the current text, and one that already read older text repeats this check
   // when it indexes.
   //
-  // Ordering is handled separately by the generation below: this fingerprint
-  // only covers runs that carry one (edit-driven refreshes and admin
-  // rebuilds), because a crawl's own tagging and summarising may legitimately
-  // change the text right after its embed run.
+  // Ordering is handled separately by the generation below: the fingerprints
+  // only cover runs that carry them (edit-driven refreshes and admin rebuilds),
+  // because a crawl's own tagging and summarising may legitimately change the
+  // text right after its embed run.
   const bookmark = await fetchBookmark(db, bookmarkId);
   if (!bookmark) {
     logger.info(
-      `[embeddings][${jobId}] Bookmark ${bookmarkId} was deleted before indexing, skipping ...`,
+      `[embeddings][${jobId}] Bookmark ${bookmarkId} not found anymore, skipping vector indexing`,
     );
     return;
   }
-  if (
-    data.textHash &&
-    isStaleEmbeddingText(await buildEmbeddingText(bookmark), data.textHash)
-  ) {
-    logger.info(
-      `[embeddings][${jobId}] The text of bookmark ${bookmarkId} changed after its embedding was generated, refreshing instead of indexing ...`,
+  if (data.textHash || data.fingerprints) {
+    const current = await buildEmbeddingTexts(bookmark);
+    // Older index jobs carry a single hash of the search text; newer ones
+    // carry a fingerprint per slot.
+    const hasStaleTextHash = isStaleEmbeddingText(
+      current.search,
+      data.textHash,
     );
-    // A text change starts a fresh refresh, not a repair of a store write.
-    await enqueueRefresh(bookmarkId, data.userId, job.priority, 0);
-    return;
+    const fingerprints = data.fingerprints;
+    const hasStaleFingerprint =
+      !!fingerprints &&
+      slots.some((slot) => {
+        const expected = fingerprints[slot];
+        if (!expected) {
+          return false;
+        }
+        return !current[slot] || fingerprint(current[slot]!) !== expected;
+      });
+    if (hasStaleTextHash || hasStaleFingerprint) {
+      logger.info(
+        `[embeddings][${jobId}] Bookmark text changed since the vectors were generated, skipping stale indexing and re-enqueueing an embed`,
+      );
+      // A text change starts a fresh refresh, not a repair of a store write.
+      await triggerEmbeddingRefresh(bookmarkId, {
+        priority: job.priority,
+        groupId: bookmark.userId,
+        ...(data.slots ? { slots: data.slots } : {}),
+        // Always force: a delayed write repair can find text that changed
+        // since its vector was generated, and the edit's own refresh exits
+        // without re-embedding when automatic indexing is disabled. Admin
+        // regeneration relies on the same forced replacement.
+        force: true,
+      });
+      return;
+    }
   }
 
   let previousGeneration: number | null = null;
 
-  // A run can hold an older text than one that already indexed. Skipping
-  // leaves the vector and the status to that newer run.
+  // A run can hold older text than one that already indexed. Skipping leaves
+  // the vectors and the status to that newer run.
   if (data.generation !== undefined) {
     const claim = await claimVectorWrite(bookmarkId, data.generation);
     if (!claim.claimed) {
@@ -688,7 +993,13 @@ export async function runIndex(
       // the repair. The flag is durable, so retry the repair from here.
       if (await needsRefresh(bookmarkId)) {
         await requestRepair(bookmarkId, repairAttempt, (nextAttempt) =>
-          enqueueRefresh(bookmarkId, data.userId, job.priority, nextAttempt),
+          enqueueRefresh(
+            bookmarkId,
+            data.userId,
+            job.priority,
+            nextAttempt,
+            data.slots,
+          ),
         );
       }
       return;
@@ -699,7 +1010,14 @@ export async function runIndex(
   const document: BookmarkVectorDocument = {
     id: bookmarkId,
     userId: data.userId,
-    vectors: { search: data.embedding },
+    vectors: {
+      // Only touch the slots this run computed: leaving a key out keeps the
+      // stored vector, `null` clears it.
+      ...(slots.includes("search") ? { search: data.embedding ?? null } : {}),
+      ...(slots.includes("similar")
+        ? { similar: data.similarEmbedding ?? null }
+        : {}),
+    },
   };
   try {
     await vectorStoreClient.addVectors([document]);
@@ -742,9 +1060,9 @@ export async function runIndex(
     throw e;
   }
 
-  // The bookmark (or its whole user) might have been deleted after the
-  // "embed" job read it, and the delete could have reached the store
-  // before this add. If it's gone now, remove the vector again.
+  // The bookmark (or its whole user) might have been deleted after the "embed"
+  // job read it, and the delete could have reached the store before this add.
+  // If it's gone now, remove the vector again.
   const afterWrite = await db.query.bookmarks.findFirst({
     where: eq(bookmarks.id, bookmarkId),
     columns: { id: true, embeddingIndexedGeneration: true },
@@ -761,7 +1079,7 @@ export async function runIndex(
 
   // Two index jobs for the same bookmark can pass the claim at the same time
   // and write out of order. If a newer generation landed while this run was
-  // writing, the store may hold this run's older vector: re-embed to repair.
+  // writing, the store may hold this run's older vectors: re-embed to repair.
   if (
     data.generation !== undefined &&
     afterWrite.embeddingIndexedGeneration !== null &&
@@ -779,24 +1097,51 @@ export async function runIndex(
     // rejected at the claim above and re-enqueues the refresh from there.
     await markNeedsRefresh(bookmarkId, data.generation);
     await requestRepair(bookmarkId, repairAttempt, (nextAttempt) =>
-      enqueueRefresh(bookmarkId, data.userId, job.priority, nextAttempt),
+      enqueueRefresh(
+        bookmarkId,
+        data.userId,
+        job.priority,
+        nextAttempt,
+        data.slots,
+      ),
     );
     return;
   }
 
-  // Only a run that persisted the vector may confirm it, and only a run that
+  // Only a run that actually persisted the vectors may confirm "success", and
+  // only a run that wrote the search profile: the status tracks whether the
+  // bookmark has a usable search vector. The early returns above leave the
+  // status untouched so the bookmark stays discoverable by
+  // `regenerate-embeddings --status pending/failure`. Only a run that
   // participates in the generation ordering may clear the repair flag.
-  await markEmbeddingSuccess(bookmarkId, data.generation !== undefined);
-
+  if (slots.includes("search")) {
+    await markEmbeddingSuccess(bookmarkId, data.generation !== undefined);
+  }
   logger.info(
-    `[embeddings][${jobId}] Indexed embedding for bookmark ${bookmarkId} with ${data.embedding?.length ?? 0} dimensions`,
+    `[embeddings][${jobId}] Indexed ${slots.join(" + ")} vector(s) for bookmark ${bookmarkId}`,
   );
+  if (isLegacyJob && serverConfig.embedding.enableSimilarArticles) {
+    // The startup backfill only looked at bookmarks that had already been
+    // indexed successfully, so a legacy index job that was still queued at
+    // upgrade time left its bookmark without a similar-articles vector.
+    // Schedule it now that this job is done. The key is the same one the
+    // backfill uses, so the two coalesce.
+    logger.info(
+      `[embeddings][${jobId}] Legacy index job, scheduling the similar-articles vector for bookmark ${bookmarkId}`,
+    );
+    await triggerEmbeddingRefresh(bookmarkId, {
+      priority: job.priority,
+      groupId: bookmark.userId,
+      slots: ["similar"],
+    });
+  }
 }
 
-// Generates the bookmark embedding and dispatches both the tagging job (carrying
-// the vector, so tagging need not wait for indexing) and a separate "index" job
-// that persists the vector. This run never calls addVectors, so it does not
-// retry on indexing failures and therefore never re-triggers tagging.
+// Generates the bookmark embeddings and dispatches both the tagging job
+// (carrying the search vector, so tagging need not wait for indexing) and a
+// separate "index" job that persists the vectors. This run never calls
+// addVectors, so it does not retry on indexing failures and therefore never
+// re-triggers tagging.
 // Exported for tests.
 export async function runEmbed(
   job: DequeuedJob<ZEmbeddingsRequest>,
@@ -810,6 +1155,7 @@ export async function runEmbed(
     logger.debug(
       `[embeddings][${jobId}] Bookmark embedding indexing is disabled, skipping embedding generation`,
     );
+    // Nothing is queued any more, so the bookmark must not stay "pending".
     await clearPendingEmbeddingStatus(bookmarkId);
     if (shouldTag) {
       await enqueueTaggingFallback(job);
@@ -843,6 +1189,7 @@ export async function runEmbed(
     logger.debug(
       `[embeddings][${jobId}] No embedding client configured, skipping embedding generation`,
     );
+    // No vector will be produced, so this bookmark cannot be "pending".
     await clearPendingEmbeddingStatus(bookmarkId);
     if (shouldTag) {
       await enqueueTagging(bookmarkId, bookmark.userId, job.priority);
@@ -850,11 +1197,52 @@ export async function runEmbed(
     return;
   }
 
-  const embeddingText = await buildEmbeddingText(bookmark);
-  if (!embeddingText) {
+  const embeddingTexts = await buildEmbeddingTexts(bookmark);
+  // Only compute the vectors whose inputs changed. A narrow refresh on a
+  // bookmark that was never indexed would leave it without the other vector,
+  // so such bookmarks get both.
+  //
+  // A forced (admin) regeneration may still request one slot on its own, but a
+  // similar-only rebuild of a bookmark without a search vector is not a real
+  // use case: it would leave the bookmark permanently without a search vector
+  // (and without ever reaching "success"), so it is widened to both as well.
+  //
+  // When related articles are disabled there is no similar vector to refresh:
+  // drop that slot, and skip a similar-only job for an already indexed
+  // bookmark. One for an unindexed bookmark still repairs the missing search
+  // vector below.
+  const activeSlots = data.slots?.filter(
+    (slot) =>
+      slot !== "similar" || serverConfig.embedding.enableSimilarArticles,
+  );
+  if (data.slots && activeSlots?.length === 0) {
+    if (bookmark.embeddingStatus === "success") {
+      logger.debug(
+        `[embeddings][${jobId}] Similar articles are disabled, skipping similar-only embedding generation`,
+      );
+      return;
+    }
+  }
+  const requestedSlots: EmbeddingSlot[] =
+    activeSlots &&
+    activeSlots.length > 0 &&
+    (bookmark.embeddingStatus === "success" ||
+      (force && activeSlots.includes("search")))
+      ? activeSlots
+      : getDefaultEmbeddingSlots();
+
+  const requestedEmbeddings = requestedSlots
+    .map((slot) => ({ slot, text: embeddingTexts[slot] }))
+    .filter(
+      (entry): entry is { slot: EmbeddingSlot; text: string } => !!entry.text,
+    );
+  const inputs = requestedEmbeddings.map((entry) => entry.text);
+  if (inputs.length === 0) {
     logger.info(
       `[embeddings][${jobId}] No content found for bookmark ${bookmarkId}, skipping embedding generation`,
     );
+    // There is nothing to embed, so no vector will ever be produced for this
+    // bookmark by this job.
     await clearPendingEmbeddingStatus(bookmarkId);
     if (shouldTag) {
       await enqueueTagging(bookmarkId, bookmark.userId, job.priority);
@@ -862,27 +1250,38 @@ export async function runEmbed(
     return;
   }
 
-  addLogFields<"embeddingsWorker.run">({
-    "embedding.text_size": embeddingText.length,
-  });
-  logger.debug(
-    `[embeddings][${jobId}] Embedding text length: ${embeddingText.length} characters`,
-  );
+  for (const { slot, text } of requestedEmbeddings) {
+    logger.debug(
+      `[embeddings][${jobId}] Embedding text length (${slot === "search" ? "search profile" : "similar articles"}): ${text.length} characters`,
+    );
+  }
 
-  const embeddingResponse = await embeddingClient.generateEmbeddingFromText([
-    embeddingText,
-  ]);
+  // One inference call generates all requested vectors (one per slot). The
+  // client validates each returned embedding against EMBEDDING_DIMENSIONS.
+  const embeddingResponse =
+    await embeddingClient.generateEmbeddingFromText(inputs);
 
   if (
     !embeddingResponse.embeddings ||
-    embeddingResponse.embeddings.length === 0
+    embeddingResponse.embeddings.length !== inputs.length
   ) {
     throw new Error(
       `[embeddings][${jobId}] No embeddings returned from inference client`,
     );
   }
 
-  const embedding = embeddingResponse.embeddings[0]!;
+  const vectors: Partial<Record<EmbeddingSlot, number[]>> = {};
+  requestedEmbeddings.forEach((entry, i) => {
+    vectors[entry.slot] = embeddingResponse.embeddings[i]!;
+  });
+  if (
+    requestedSlots.includes("search") &&
+    (!vectors.search || !embeddingTexts.search)
+  ) {
+    throw new Error(
+      `[embeddings][${jobId}] Failed to generate the search-profile embedding for bookmark ${bookmarkId}`,
+    );
+  }
   addLogFields<"embeddingsWorker.run">({
     "embedding.prompt_tokens": embeddingResponse.promptTokens,
     "embedding.total_tokens": embeddingResponse.totalTokens,
@@ -890,26 +1289,44 @@ export async function runEmbed(
 
   // Hand off persistence to a separate "index" job whose retries are isolated
   // from tagging, then dispatch tagging last so nothing after it can throw and
-  // cause this run to retry (and double-enqueue tagging).
+  // cause this run to retry (and double-enqueue tagging). Tagging gets the
+  // search-profile vector, matching what semantic search ranks against.
   await EmbeddingsQueue.enqueue(
     {
       type: "index",
       bookmarkId,
       userId: bookmark.userId,
-      embedding,
       generation,
       // Carry the repair chain forward so a re-embed triggered by a repair
       // cannot reset the bound.
       ...(data.repairAttempt !== undefined
         ? { repairAttempt: data.repairAttempt }
         : {}),
+      slots: requestedSlots,
+      ...(force ? { force } : {}),
+      ...(vectors.search ? { embedding: vectors.search } : {}),
+      ...(vectors.similar ? { similarEmbedding: vectors.similar } : {}),
       // Edit-driven refreshes and admin rebuilds verify at index time that the
       // text they embedded is still current. A crawl's own embed does not: its
       // tagging and summarising may legitimately change the text right after
       // this run, and re-embedding for that would double the inference work.
-      // This fingerprint is about text currency only: write ordering is
+      // These fingerprints are about text currency only: write ordering is
       // covered for every run by `generation`.
-      ...(shouldTag ? {} : { textHash: hashEmbeddingText(embeddingText) }),
+      ...(shouldTag
+        ? {}
+        : {
+            ...(embeddingTexts.search && requestedSlots.includes("search")
+              ? { textHash: fingerprint(embeddingTexts.search) }
+              : {}),
+            fingerprints: {
+              ...(embeddingTexts.search && requestedSlots.includes("search")
+                ? { search: fingerprint(embeddingTexts.search) }
+                : {}),
+              ...(embeddingTexts.similar && requestedSlots.includes("similar")
+                ? { similar: fingerprint(embeddingTexts.similar) }
+                : {}),
+            },
+          }),
     },
     {
       priority: job.priority,
@@ -917,10 +1334,15 @@ export async function runEmbed(
     },
   );
   if (shouldTag) {
-    await enqueueTagging(bookmarkId, bookmark.userId, job.priority, embedding);
+    await enqueueTagging(
+      bookmarkId,
+      bookmark.userId,
+      job.priority,
+      vectors.search,
+    );
   }
 
   logger.info(
-    `[embeddings][${jobId}] Generated embedding for bookmark ${bookmarkId} with ${embedding.length} dimensions using ${embeddingResponse.totalTokens ?? "unknown"} tokens; dispatched indexing${shouldTag ? " + tagging" : ""}`,
+    `[embeddings][${jobId}] Generated ${inputs.length} embeddings for bookmark ${bookmarkId} (${inputs.map((t) => `${t.length} chars`).join(", ")}) using ${embeddingResponse.totalTokens ?? "unknown"} tokens; dispatched indexing${shouldTag ? " + tagging" : ""}`,
   );
 }

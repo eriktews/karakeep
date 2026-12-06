@@ -21,6 +21,7 @@ import {
   ASSET_TYPES,
   readAsset,
   setSpanAttributes,
+  triggerEmbeddingRefresh,
   triggerSearchReindex,
 } from "@karakeep/shared-server";
 import serverConfig from "@karakeep/shared/config";
@@ -34,6 +35,7 @@ import { WebhooksService } from "@karakeep/trpc/models/webhooks.service";
 
 import { getBookmarkDomain } from "../../network";
 import { buildImpersonatingTRPCClient } from "../../trpc";
+import { shouldRefreshEmbeddingAfterTagging } from "../utils/crawlerUtils";
 
 /**
  * The maximum length of the relevant tag names to avoid bloating the inference context.
@@ -416,9 +418,9 @@ async function connectTags(
   bookmarkId: string,
   inferredTags: string[],
   userId: string,
-) {
+): Promise<boolean> {
   if (inferredTags.length == 0) {
-    return;
+    return false;
   }
 
   // This transaction reads before writing, so reserve the writer slot before
@@ -521,6 +523,14 @@ async function connectTags(
       tagId: t.tagId,
     })),
   ]);
+
+  // AI tags are detached and re-attached wholesale on every run, so comparing
+  // the two sets is what tells whether the bookmark's tag set actually changed.
+  const previousTagIds = new Set(res.detachedTags.map((t) => t.tagId));
+  const currentTagIds = new Set(res.attachedTags.map((t) => t.tagId));
+  const added = [...currentTagIds].some((id) => !previousTagIds.has(id));
+  const removed = [...previousTagIds].some((id) => !currentTagIds.has(id));
+  return added || removed;
 }
 
 async function fetchBookmark(linkId: string) {
@@ -580,6 +590,10 @@ async function getPotentiallyRelevantTags(
             id: bookmarkId,
             limit: 10,
             userId,
+            rankingScoreThreshold: RELEVANT_TAG_SCORE_THRESHOLD,
+            // Rank against the rich search-profile vectors, so this path sees
+            // the same neighbours as the search({vector}) path above.
+            embedder: "search",
           })
           .then((r) => r.hits.map((r) => r.id));
 
@@ -708,7 +722,7 @@ export async function runTagging(
     return;
   }
 
-  await connectTags(bookmarkId, tags, bookmark.userId);
+  const tagsChanged = await connectTags(bookmarkId, tags, bookmark.userId);
 
   // Propagate priority to child jobs
   const enqueueOpts: EnqueueOptions = {
@@ -729,4 +743,38 @@ export async function runTagging(
 
   // Update the search index
   await triggerSearchReindex(bookmarkId, enqueueOpts);
+  if (tagsChanged) {
+    // Re-read the bookmark's current status after saving the tags: an
+    // in-flight embedding or index job may have settled while tagging ran.
+    const currentBookmark = await db.query.bookmarks.findFirst({
+      where: eq(bookmarks.id, bookmarkId),
+      columns: {
+        embeddingStatus: true,
+      },
+      with: {
+        link: {
+          columns: {
+            crawlStatusCode: true,
+            readerViewReasons: true,
+          },
+        },
+      },
+    });
+    if (
+      currentBookmark &&
+      shouldRefreshEmbeddingAfterTagging(
+        currentBookmark,
+        Boolean(job.data.embedding && job.data.embedding.length > 0),
+      )
+    ) {
+      // Tags are part of the search-profile embedding text, so the vector
+      // written by the embed run (which happens before tagging) is stale now.
+      // The lean similar-articles text doesn't embed tags, so only the search
+      // slot changes.
+      await triggerEmbeddingRefresh(bookmarkId, {
+        ...enqueueOpts,
+        slots: ["search"],
+      });
+    }
+  }
 }

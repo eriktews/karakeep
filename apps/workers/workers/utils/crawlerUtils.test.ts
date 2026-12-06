@@ -3,6 +3,7 @@ import { describe, expect, it } from "vitest";
 import {
   normalizeBrowserUserAgent,
   shouldEmbedAfterCrawl,
+  shouldRefreshEmbeddingAfterTagging,
 } from "./crawlerUtils";
 
 describe("shouldEmbedAfterCrawl", () => {
@@ -28,6 +29,67 @@ describe("shouldEmbedAfterCrawl", () => {
     expect(shouldEmbedAfterCrawl(200, true, true)).toBe(true);
     expect(shouldEmbedAfterCrawl(500, false, true)).toBe(true);
     expect(shouldEmbedAfterCrawl(404, false, true)).toBe(true);
+  });
+});
+
+describe("shouldRefreshEmbeddingAfterTagging", () => {
+  const crawled = (
+    overrides: {
+      embeddingStatus?: "success" | "failure" | "pending" | null;
+      crawlStatusCode?: number | null;
+      readerViewReasons?: string[] | null;
+    } = {},
+  ) => ({
+    embeddingStatus:
+      overrides.embeddingStatus !== undefined
+        ? overrides.embeddingStatus
+        : "success",
+    link: {
+      crawlStatusCode: overrides.crawlStatusCode ?? 200,
+      readerViewReasons: overrides.readerViewReasons ?? [],
+    },
+  });
+
+  it("refreshes when the tag job carried a fresh embedding", () => {
+    expect(
+      shouldRefreshEmbeddingAfterTagging(
+        crawled({ embeddingStatus: null }),
+        true,
+      ),
+    ).toBe(true);
+  });
+
+  it("refreshes a bookmark that is embedded or still being embedded", () => {
+    expect(shouldRefreshEmbeddingAfterTagging(crawled(), false)).toBe(true);
+    expect(
+      shouldRefreshEmbeddingAfterTagging(
+        crawled({ embeddingStatus: "pending" }),
+        false,
+      ),
+    ).toBe(true);
+  });
+
+  it("skips bookmarks without a usable embedding", () => {
+    for (const embeddingStatus of ["failure", null] as const) {
+      expect(
+        shouldRefreshEmbeddingAfterTagging(crawled({ embeddingStatus }), false),
+      ).toBe(false);
+    }
+  });
+
+  it("never refreshes pages that were excluded from embedding", () => {
+    expect(
+      shouldRefreshEmbeddingAfterTagging(
+        crawled({ crawlStatusCode: 404 }),
+        true,
+      ),
+    ).toBe(false);
+    expect(
+      shouldRefreshEmbeddingAfterTagging(
+        crawled({ readerViewReasons: ["challenge_page"] }),
+        true,
+      ),
+    ).toBe(false);
   });
 });
 

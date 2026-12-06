@@ -66,6 +66,43 @@ export function shouldEmbedAfterCrawl(
 }
 
 /**
+ * Whether tagging should refresh the bookmark's embedding.
+ *
+ * Tags are part of the search-profile text and tagging happens after the embed
+ * job, so a changed tag set makes the vector stale. Only refresh when a
+ * search vector is known to exist (or is being produced right now), and never
+ * for pages that were excluded from embedding in the first place.
+ */
+export function shouldRefreshEmbeddingAfterTagging(
+  bookmark: {
+    embeddingStatus: "success" | "failure" | "pending" | null;
+    link?: {
+      crawlStatusCode: number | null;
+      readerViewReasons: string[] | null;
+    } | null;
+  },
+  hasEmbeddingFromJob: boolean,
+): boolean {
+  if (
+    !hasEmbeddingFromJob &&
+    bookmark.embeddingStatus !== "success" &&
+    bookmark.embeddingStatus !== "pending"
+  ) {
+    return false;
+  }
+  if (bookmark.link) {
+    const isChallengePage =
+      bookmark.link.readerViewReasons?.includes("challenge_page") ?? false;
+    if (
+      !shouldEmbedAfterCrawl(bookmark.link.crawlStatusCode, isChallengePage)
+    ) {
+      return false;
+    }
+  }
+  return true;
+}
+
+/**
  * Turns the browser's own user agent into the one a regular (non-headless)
  * Chrome of the same version and platform would send: drops the "Headless"
  * marker and applies Chrome's user-agent reduction (minor version zeroed).

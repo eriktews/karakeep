@@ -5,6 +5,7 @@ import { bookmarks, customPrompts, users } from "@karakeep/db/schema";
 import {
   addLogFields,
   setSpanAttributes,
+  triggerEmbeddingRefresh,
   triggerSearchReindex,
   ZOpenAIRequest,
 } from "@karakeep/shared-server";
@@ -188,10 +189,17 @@ export async function runSummarization(
     })
     .where(eq(bookmarks.id, bookmarkId));
 
-  await triggerSearchReindex(bookmarkId, {
-    priority: job.priority,
-    groupId: bookmarkData.userId,
-  });
+  await Promise.all([
+    triggerSearchReindex(bookmarkId, {
+      priority: job.priority,
+      groupId: bookmarkData.userId,
+    }),
+    // A new or changed summary feeds both embedding profiles.
+    triggerEmbeddingRefresh(bookmarkId, {
+      priority: job.priority,
+      groupId: bookmarkData.userId,
+    }),
+  ]);
 
   return "summarized";
 }
