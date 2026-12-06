@@ -10,6 +10,11 @@ interface MeiliVectorDocument {
   userId: string;
 }
 
+// The search profile keeps the index name used before the split, so existing
+// installations keep their vectors.
+const SEARCH_INDEX = "bookmarks_vectors";
+const SIMILAR_INDEX = "bookmarks_similar_vectors";
+
 describe("Embeddings Worker Tests", () => {
   const karakeepPort = inject("karakeepPort");
   const meiliPort = inject("meiliPort");
@@ -32,7 +37,7 @@ describe("Embeddings Worker Tests", () => {
     });
   });
 
-  it("indexes and deletes bookmark embeddings", async () => {
+  it("indexes and deletes all bookmark embeddings", async () => {
     const { data: createdBookmark, error } = await client.POST("/bookmarks", {
       body: {
         type: "text",
@@ -57,6 +62,16 @@ describe("Embeddings Worker Tests", () => {
       return bookmark?.embeddingStatus === "success";
     }, "Text bookmark embedding is indexed");
 
+    // "success" is only written once the vectors are persisted, but assert
+    // both profiles explicitly so a missing similar vector is caught.
+    await waitUntil(async () => {
+      const [searchVector, similarVector] = await Promise.all([
+        getVectorDocument(meiliPort, SEARCH_INDEX, createdBookmark.id),
+        getVectorDocument(meiliPort, SIMILAR_INDEX, createdBookmark.id),
+      ]);
+      return searchVector !== null && similarVector !== null;
+    }, "Both bookmark vectors are indexed");
+
     const { response: deleteResponse } = await client.DELETE(
       "/bookmarks/{bookmarkId}",
       {
@@ -71,21 +86,22 @@ describe("Embeddings Worker Tests", () => {
     expect(deleteResponse.status).toBe(204);
 
     await waitUntil(async () => {
-      const deletedVector = await getVectorDocument(
-        meiliPort,
-        createdBookmark.id,
-      );
-      return deletedVector === null;
-    }, "Text bookmark embedding is deleted");
+      const [searchVector, similarVector] = await Promise.all([
+        getVectorDocument(meiliPort, SEARCH_INDEX, createdBookmark.id),
+        getVectorDocument(meiliPort, SIMILAR_INDEX, createdBookmark.id),
+      ]);
+      return searchVector === null && similarVector === null;
+    }, "Both bookmark vectors are deleted");
   }, 120000);
 });
 
 async function getVectorDocument(
   meiliPort: number,
+  indexName: string,
   bookmarkId: string,
 ): Promise<MeiliVectorDocument | null> {
   const response = await fetch(
-    `http://localhost:${meiliPort}/indexes/bookmarks_vectors/documents/${bookmarkId}?fields=id,userId`,
+    `http://localhost:${meiliPort}/indexes/${indexName}/documents/${bookmarkId}?fields=id,userId`,
     {
       headers: {
         Authorization: "Bearer dummy",
