@@ -2,10 +2,21 @@ import { z } from "zod";
 
 import { PluginManager, PluginType } from "./plugins";
 
+/**
+ * The two representations of a bookmark's content that are embedded:
+ * - `search`: the rich profile used for semantic search and tag suggestions.
+ * - `similar`: a lean profile used to find related articles.
+ */
+export type BookmarkVectorSlot = "search" | "similar";
+
 export const zBookmarkVectorDocument = z.object({
   id: z.string(),
   userId: z.string(),
-  vector: z.array(z.number()),
+  // Omitted slots leave the stored vector untouched; `null` clears it.
+  vectors: z.object({
+    search: z.array(z.number()).nullish(),
+    similar: z.array(z.number()).nullish(),
+  }),
 });
 
 export type BookmarkVectorDocument = z.infer<typeof zBookmarkVectorDocument>;
@@ -50,6 +61,9 @@ export interface VectorSimilarSearchOptions {
   // Drop hits whose ranking score is below this threshold (0..1). Omitted
   // leaves the vector store's own default in place.
   rankingScoreThreshold?: number;
+  // Which representation ranks the neighbours. Defaults to the rich search
+  // profile, which is what the tagging fallback relies on.
+  embedder?: BookmarkVectorSlot;
 }
 
 export interface VectorSearchResponse {
@@ -133,9 +147,9 @@ export interface VectorStoreClient {
   ): Promise<VectorSearchResponse>;
 
   /**
-   * Clear all vectors from the index
+   * Clear stored vectors. Defaults to both representations.
    */
-  clearIndex(): Promise<void>;
+  clearIndex(slots?: BookmarkVectorSlot[]): Promise<void>;
 
   /**
    * Get the vector store health

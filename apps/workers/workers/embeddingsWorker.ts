@@ -699,7 +699,7 @@ export async function runIndex(
   const document: BookmarkVectorDocument = {
     id: bookmarkId,
     userId: data.userId,
-    vector: data.embedding,
+    vectors: { search: data.embedding },
   };
   try {
     await vectorStoreClient.addVectors([document]);

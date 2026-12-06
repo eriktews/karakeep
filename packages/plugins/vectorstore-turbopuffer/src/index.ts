@@ -3,6 +3,7 @@ import type { Filter, Row, Turbopuffer } from "@turbopuffer/turbopuffer";
 import type { PluginProvider } from "@karakeep/shared/plugins";
 import type {
   BookmarkVectorDocument,
+  BookmarkVectorSlot,
   DeleteVectorsOptions,
   VectorSearchOptions,
   VectorSearchResponse,
@@ -42,6 +43,8 @@ const DEFAULT_LIMIT = 10;
 const FIND_SIMILAR_SCORE_THRESHOLD = 0.75;
 // turbopuffer refuses `top_k` above this value.
 const MAX_TOP_K = 10_000;
+const SLOTS: BookmarkVectorSlot[] = ["search", "similar"];
+const DEFAULT_EMBEDDER: BookmarkVectorSlot = "search";
 
 /**
  * Maps turbopuffer's `$dist` to karakeep's 0..1 vector ranking score.
@@ -69,29 +72,29 @@ export class TurbopufferVectorClient implements VectorStoreClient {
     private config: TurbopufferVectorConfig,
   ) {}
 
-  private namespaceFor(userId: string): string {
-    return vectorNamespace(this.config.namespacePrefix, userId);
+  private namespaceFor(
+    userId: string,
+    slot: BookmarkVectorSlot = DEFAULT_EMBEDDER,
+  ): string {
+    return vectorNamespace(this.config.namespacePrefix, userId, slot);
   }
 
   async addVectors(documents: BookmarkVectorDocument[]): Promise<void> {
     try {
-      await Promise.all(
-        [...groupByUserId(documents)].map(([userId, docs]) =>
-          this.client.namespace(this.namespaceFor(userId)).write({
-            upsert_rows: docs.map((doc) => ({
-              id: doc.id,
-              [VECTOR_ATTRIBUTE]: doc.vector,
-            })),
-            distance_metric: DISTANCE_METRIC,
-            schema: {
-              [VECTOR_ATTRIBUTE]: {
-                type: `[${this.config.dimensions}]f32`,
-                ann: true,
-              },
-            },
-          }),
-        ),
-      );
+      const writes: Promise<void>[] = [];
+      for (const slot of SLOTS) {
+        // `undefined` leaves the stored vector alone; only documents that carry
+        // this slot (a vector or `null`) need a write.
+        const forSlot = documents.filter(
+          (doc) => doc.vectors[slot] !== undefined,
+        );
+        for (const [userId, docs] of groupByUserId(forSlot)) {
+          writes.push(
+            this.writeVectors(this.namespaceFor(userId, slot), docs, slot),
+          );
+        }
+      }
+      await Promise.all(writes);
     } catch (error) {
       if (isDefiniteWriteFailure(error)) {
         throw error;
@@ -104,6 +107,45 @@ export class TurbopufferVectorClient implements VectorStoreClient {
         { cause: error },
       );
     }
+  }
+
+  private async writeVectors(
+    namespace: string,
+    documents: BookmarkVectorDocument[],
+    slot: BookmarkVectorSlot,
+  ): Promise<void> {
+    const upserts = documents.filter((doc) => doc.vectors[slot] !== null);
+    const deletes = documents
+      .filter((doc) => doc.vectors[slot] === null)
+      .map((doc) => doc.id);
+
+    const writes: Promise<unknown>[] = [];
+    if (upserts.length > 0) {
+      writes.push(
+        this.client.namespace(namespace).write({
+          upsert_rows: upserts.map((doc) => ({
+            id: doc.id,
+            [VECTOR_ATTRIBUTE]: doc.vectors[slot]!,
+          })),
+          distance_metric: DISTANCE_METRIC,
+          schema: {
+            [VECTOR_ATTRIBUTE]: {
+              type: `[${this.config.dimensions}]f32`,
+              ann: true,
+            },
+          },
+        }),
+      );
+    }
+    if (deletes.length > 0) {
+      writes.push(this.client.namespace(namespace).write({ deletes }));
+    }
+    await Promise.all(writes).catch((error: unknown) => {
+      if (isNotFound(error)) {
+        return;
+      }
+      throw error;
+    });
   }
 
   async deleteVectors(
@@ -122,20 +164,28 @@ export class TurbopufferVectorClient implements VectorStoreClient {
       );
       return;
     }
-    try {
-      await this.client
-        .namespace(this.namespaceFor(userId))
-        .write({ deletes: ids });
-    } catch (error) {
-      if (isNotFound(error)) {
-        return;
-      }
-      throw error;
-    }
+    await Promise.all(
+      SLOTS.map(async (slot) => {
+        try {
+          await this.client
+            .namespace(this.namespaceFor(userId, slot))
+            .write({ deletes: ids });
+        } catch (error) {
+          if (isNotFound(error)) {
+            return;
+          }
+          throw error;
+        }
+      }),
+    );
   }
 
   async deleteUserVectors(userId: string): Promise<void> {
-    await deleteNamespace(this.client, this.namespaceFor(userId));
+    await Promise.all(
+      SLOTS.map((slot) =>
+        deleteNamespace(this.client, this.namespaceFor(userId, slot)),
+      ),
+    );
   }
 
   async search(options: VectorSearchOptions): Promise<VectorSearchResponse> {
@@ -145,7 +195,7 @@ export class TurbopufferVectorClient implements VectorStoreClient {
       return { hits: [], processingTimeMs: Date.now() - start };
     }
     const rows = await this.annQuery(
-      this.namespaceFor(options.userId),
+      this.namespaceFor(options.userId, "search"),
       options.vector,
       clauses,
       options.limit ?? DEFAULT_LIMIT,
@@ -166,7 +216,10 @@ export class TurbopufferVectorClient implements VectorStoreClient {
     }
     const limit = options.limit ?? DEFAULT_LIMIT;
     const offset = options.offset ?? 0;
-    const namespace = this.namespaceFor(options.userId);
+    const namespace = this.namespaceFor(
+      options.userId,
+      options.embedder ?? DEFAULT_EMBEDDER,
+    );
 
     const vector = await this.getVector(namespace, options.id);
     if (!vector) {
@@ -259,15 +312,19 @@ export class TurbopufferVectorClient implements VectorStoreClient {
       .filter((hit) => threshold === undefined || hit.score >= threshold);
   }
 
-  async clearIndex(): Promise<void> {
+  async clearIndex(
+    slots: BookmarkVectorSlot[] = ["search", "similar"],
+  ): Promise<void> {
     const prefix = this.config.namespacePrefix;
-    const namespaces = (
-      await listNamespaces(this.client, vectorNamespacesPrefix(prefix))
-    ).filter((ns) => isVectorNamespace(prefix, ns));
-    logger.info(
-      `[${PLUGIN_NAME}] Clearing the index: deleting ${namespaces.length} namespace(s)`,
-    );
-    await deleteNamespaces(this.client, namespaces);
+    for (const slot of slots) {
+      const namespaces = (
+        await listNamespaces(this.client, vectorNamespacesPrefix(prefix, slot))
+      ).filter((ns) => isVectorNamespace(prefix, ns, slot));
+      logger.info(
+        `[${PLUGIN_NAME}] Clearing the ${slot} index: deleting ${namespaces.length} namespace(s)`,
+      );
+      await deleteNamespaces(this.client, namespaces);
+    }
   }
 
   async getHealth(): Promise<boolean> {

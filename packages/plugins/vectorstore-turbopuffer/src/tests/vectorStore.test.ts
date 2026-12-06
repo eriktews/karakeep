@@ -15,6 +15,7 @@ import {
 const PREFIX = "kk";
 const USER = "user1";
 const NS_PATH = `/v2/namespaces/${PREFIX}-vec-${USER}`;
+const SIMILAR_NS_PATH = `/v2/namespaces/${PREFIX}-vec-similar-${USER}`;
 
 function setup(handler?: Handler) {
   const fake = createFakeTurbopuffer(handler);
@@ -39,30 +40,53 @@ it("maps cosine distance to Meilisearch's (1 + cosine) / 2, clamped to 0..1", ()
 });
 
 describe("TurbopufferVectorClient", () => {
-  it("upserts vectors into each user's vector namespace", async () => {
+  it("upserts each profile into its own per-user namespace", async () => {
     const { client, requests } = setup();
     await client.addVectors([
-      { id: "b1", userId: USER, vector: [0.1, 0.2, 0.3] },
-      { id: "b2", userId: USER, vector: [0.4, 0.5, 0.6] },
-      { id: "b3", userId: "other", vector: [0.7, 0.8, 0.9] },
-    ]);
-    expect(requests).toHaveLength(2);
-    expect(requests).toContainEqual({
-      method: "POST",
-      path: NS_PATH,
-      query: {},
-      body: {
-        upsert_rows: [
-          { id: "b1", vector: [0.1, 0.2, 0.3] },
-          { id: "b2", vector: [0.4, 0.5, 0.6] },
-        ],
-        distance_metric: "cosine_distance",
-        schema: { vector: { type: "[3]f32", ann: true } },
+      { id: "b1", userId: USER, vectors: { search: [0.1, 0.2, 0.3] } },
+      { id: "b2", userId: USER, vectors: { similar: [0.4, 0.5, 0.6] } },
+      {
+        id: "b3",
+        userId: "other",
+        vectors: { search: [0.7, 0.8, 0.9], similar: [0.1, 0.1, 0.1] },
       },
-    });
-    expect(requests.map((r) => r.path)).toContain(
-      `/v2/namespaces/${PREFIX}-vec-other`,
+    ]);
+
+    const byPath = requests.map((r) => ({
+      path: r.path,
+      ids: (r.body as { upsert_rows: { id: string }[] }).upsert_rows.map(
+        (row) => row.id,
+      ),
+    }));
+    expect(byPath).toEqual(
+      expect.arrayContaining([
+        { path: NS_PATH, ids: ["b1"] },
+        { path: SIMILAR_NS_PATH, ids: ["b2"] },
+        { path: `/v2/namespaces/${PREFIX}-vec-other`, ids: ["b3"] },
+        {
+          path: `/v2/namespaces/${PREFIX}-vec-similar-other`,
+          ids: ["b3"],
+        },
+      ]),
     );
+    expect(byPath).toHaveLength(4);
+  });
+
+  it("leaves an omitted profile alone and deletes a null one", async () => {
+    const { client, requests } = setup();
+    await client.addVectors([
+      { id: "b1", userId: USER, vectors: {} },
+      { id: "b2", userId: USER, vectors: { search: null } },
+    ]);
+
+    expect(requests).toEqual([
+      {
+        method: "POST",
+        path: NS_PATH,
+        query: {},
+        body: { deletes: ["b2"] },
+      },
+    ]);
   });
 
   it("searches with ANN, maps scores and applies the threshold", async () => {
@@ -133,6 +157,26 @@ describe("TurbopufferVectorClient", () => {
     expect(resp.hasMore).toBe(false);
   });
 
+  it("reads the similar profile from its own namespace when asked", async () => {
+    const { client, requests } = setup((req) =>
+      (req.body as { rank_by: unknown[] }).rank_by[1] === "asc"
+        ? queryResponse([{ id: "b1", vector: [0, 1, 0] }])
+        : hits(["b2", 0.2]),
+    );
+    const resp = await client.findSimilar({
+      userId: USER,
+      id: "b1",
+      embedder: "similar",
+      limit: 4,
+    });
+
+    expect(requests.map((r) => r.path)).toEqual([
+      `${SIMILAR_NS_PATH}/query`,
+      `${SIMILAR_NS_PATH}/query`,
+    ]);
+    expect(resp.hits).toEqual([{ id: "b2", score: 0.9 }]);
+  });
+
   it("pages with an offset after applying the caller's threshold", async () => {
     const { client, requests } = setup((req) =>
       (req.body as { rank_by: unknown[] }).rank_by[1] === "asc"
@@ -190,34 +234,64 @@ describe("TurbopufferVectorClient", () => {
     await client.deleteVectors(["b2"]);
     expect(requests).toEqual([
       { method: "POST", path: NS_PATH, query: {}, body: { deletes: ["b1"] } },
+      {
+        method: "POST",
+        path: SIMILAR_NS_PATH,
+        query: {},
+        body: { deletes: ["b1"] },
+      },
     ]);
   });
 
-  it("clears only this deployment's vector namespaces", async () => {
-    const { client, requests } = setup((req) =>
-      req.method === "GET"
-        ? {
-            body: {
-              namespaces: [
-                { id: `${PREFIX}-vec-u1` },
-                { id: `${PREFIX}-vec-u2` },
-                { id: `${PREFIX}-vec-staging-u1` },
-              ],
-            },
-          }
-        : undefined,
-    );
+  it("clears only this deployment's vector namespaces, slot by slot", async () => {
+    const { client, requests } = setup((req) => {
+      if (req.method !== "GET") {
+        return undefined;
+      }
+      if (req.query.prefix === `${PREFIX}-vec-similar-`) {
+        return {
+          body: {
+            namespaces: [
+              { id: `${PREFIX}-vec-similar-u1` },
+              { id: `${PREFIX}-vec-u1` },
+            ],
+          },
+        };
+      }
+      return {
+        body: {
+          namespaces: [
+            { id: `${PREFIX}-vec-u1` },
+            { id: `${PREFIX}-vec-u2` },
+            { id: `${PREFIX}-vec-similar-u1` },
+            { id: `${PREFIX}-vec-staging-u1` },
+          ],
+        },
+      };
+    });
     await client.clearIndex();
-    expect(requests[0].query).toMatchObject({ prefix: `${PREFIX}-vec-` });
     expect(
       requests
         .filter((r) => r.method === "DELETE")
         .map((r) => r.path)
         .sort(),
     ).toEqual([
+      `/v2/namespaces/${PREFIX}-vec-similar-u1`,
       `/v2/namespaces/${PREFIX}-vec-u1`,
       `/v2/namespaces/${PREFIX}-vec-u2`,
     ]);
+  });
+
+  it("clears a single slot when asked", async () => {
+    const { client, requests } = setup((req) =>
+      req.method === "GET"
+        ? { body: { namespaces: [{ id: `${PREFIX}-vec-similar-u1` }] } }
+        : undefined,
+    );
+    await client.clearIndex(["similar"]);
+    expect(
+      requests.filter((r) => r.method === "DELETE").map((r) => r.path),
+    ).toEqual([`/v2/namespaces/${PREFIX}-vec-similar-u1`]);
   });
 });
 
@@ -230,7 +304,9 @@ describe("TurbopufferVectorClient write failures", () => {
     }));
 
     const error = await client
-      .addVectors([{ id: "b1", userId: USER, vector: [0.1, 0.2, 0.3] }])
+      .addVectors([
+        { id: "b1", userId: USER, vectors: { search: [0.1, 0.2, 0.3] } },
+      ])
       .catch((e) => e);
 
     expect(error).toBeInstanceOf(Error);
@@ -245,7 +321,9 @@ describe("TurbopufferVectorClient write failures", () => {
     }));
 
     const error = await client
-      .addVectors([{ id: "b1", userId: USER, vector: [0.1, 0.2, 0.3] }])
+      .addVectors([
+        { id: "b1", userId: USER, vectors: { search: [0.1, 0.2, 0.3] } },
+      ])
       .catch((e) => e);
 
     expect(isUncertainVectorWriteError(error)).toBe(true);
